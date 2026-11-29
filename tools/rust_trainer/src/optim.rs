@@ -586,4 +586,150 @@ impl MuonAdamW {
             g.step(cublas, stream);
         }
     }
+
+    pub fn save_weights(&self, path: &std::path::Path) {
+        use std::io::{BufWriter, Write};
+        let mut w = BufWriter::new(std::fs::File::create(path).expect("create weights.bin"));
+        w.write_all(b"MSFW0001").unwrap();
+        w.write_all(&(self.adamw_groups.len() as u32).to_le_bytes()).unwrap();
+        w.write_all(&(self.muon_groups.len() as u32).to_le_bytes()).unwrap();
+        for g in &self.adamw_groups {
+            let v = g.params_f32.copy_to_vec_sync();
+            w.write_all(&(v.len() as u64).to_le_bytes()).unwrap();
+            let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+            w.write_all(bytes).unwrap();
+        }
+        for g in &self.muon_groups {
+            let v = g.params_f32.copy_to_vec_sync();
+            w.write_all(&(v.len() as u64).to_le_bytes()).unwrap();
+            let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+            w.write_all(bytes).unwrap();
+        }
+        w.flush().unwrap();
+    }
+
+    pub fn load_weights(&mut self, path: &std::path::Path, stream: &CudaStream) {
+        use std::io::{BufReader, Read};
+        let mut r = BufReader::new(std::fs::File::open(path).expect("open weights.bin"));
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, b"MSFW0001", "invalid weights.bin magic");
+        let mut hdr = [0u8; 8];
+        r.read_exact(&mut hdr).unwrap();
+        let n_adam = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+        let n_muon = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        assert_eq!(n_adam, self.adamw_groups.len(), "adamw group count mismatch");
+        assert_eq!(n_muon, self.muon_groups.len(), "muon group count mismatch");
+        for g in &mut self.adamw_groups {
+            let mut lbuf = [0u8; 8];
+            r.read_exact(&mut lbuf).unwrap();
+            let n = u64::from_le_bytes(lbuf) as usize;
+            assert_eq!(n, g.len, "adamw group {} len mismatch", g.name);
+            let mut v = vec![0.0f32; n];
+            let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) };
+            r.read_exact(bytes).unwrap();
+            g.params_f32.copy_from_slice_sync(&v);
+        }
+        for g in &mut self.muon_groups {
+            let mut lbuf = [0u8; 8];
+            r.read_exact(&mut lbuf).unwrap();
+            let n = u64::from_le_bytes(lbuf) as usize;
+            assert_eq!(n, g.k * g.rows * g.cols, "muon group len mismatch");
+            let mut v = vec![0.0f32; n];
+            let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) };
+            r.read_exact(bytes).unwrap();
+            g.params_f32.copy_from_slice_sync(&v);
+        }
+        self.sync_all_bf16_caches(stream);
+        stream.sync();
+    }
+
+    pub fn save_optim(&self, path: &std::path::Path) {
+        use std::io::{BufWriter, Write};
+        let mut w = BufWriter::new(std::fs::File::create(path).expect("create optim.bin"));
+        w.write_all(b"MSFO0001").unwrap();
+        w.write_all(&(self.adamw_groups.len() as u32).to_le_bytes()).unwrap();
+        w.write_all(&(self.muon_groups.len() as u32).to_le_bytes()).unwrap();
+        for g in &self.adamw_groups {
+            w.write_all(&g.step_count.to_le_bytes()).unwrap();
+            let m = g.m_f32.copy_to_vec_sync();
+            let v = g.v_f32.copy_to_vec_sync();
+            w.write_all(&(m.len() as u64).to_le_bytes()).unwrap();
+            let mb = unsafe { std::slice::from_raw_parts(m.as_ptr() as *const u8, m.len() * 4) };
+            let vb = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+            w.write_all(mb).unwrap();
+            w.write_all(vb).unwrap();
+            if let Some(ref ls) = g.last_step {
+                let lv = ls.copy_to_vec_sync();
+                w.write_all(&(lv.len() as u64).to_le_bytes()).unwrap();
+                let lb = unsafe { std::slice::from_raw_parts(lv.as_ptr() as *const u8, lv.len() * 4) };
+                w.write_all(lb).unwrap();
+            } else {
+                w.write_all(&0u64.to_le_bytes()).unwrap();
+            }
+        }
+        for g in &self.muon_groups {
+            let mom = g.mom_f32.copy_to_vec_sync();
+            let sm = g.sec_mom_f32.copy_to_vec_sync();
+            w.write_all(&(mom.len() as u64).to_le_bytes()).unwrap();
+            w.write_all(&(sm.len() as u64).to_le_bytes()).unwrap();
+            let mb = unsafe { std::slice::from_raw_parts(mom.as_ptr() as *const u8, mom.len() * 4) };
+            let sb = unsafe { std::slice::from_raw_parts(sm.as_ptr() as *const u8, sm.len() * 4) };
+            w.write_all(mb).unwrap();
+            w.write_all(sb).unwrap();
+        }
+        w.flush().unwrap();
+    }
+
+    pub fn load_optim(&mut self, path: &std::path::Path, stream: &CudaStream) {
+        use std::io::{BufReader, Read};
+        let mut r = BufReader::new(std::fs::File::open(path).expect("open optim.bin"));
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, b"MSFO0001", "invalid optim.bin magic");
+        let mut hdr = [0u8; 8];
+        r.read_exact(&mut hdr).unwrap();
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize, self.adamw_groups.len());
+        assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize, self.muon_groups.len());
+        for g in &mut self.adamw_groups {
+            let mut sc = [0u8; 4];
+            let mut lbuf = [0u8; 8];
+            r.read_exact(&mut sc).unwrap();
+            g.step_count = i32::from_le_bytes(sc);
+            r.read_exact(&mut lbuf).unwrap();
+            let n = u64::from_le_bytes(lbuf) as usize;
+            assert_eq!(n, g.len);
+            let mut m = vec![0.0f32; n];
+            let mut v = vec![0.0f32; n];
+            r.read_exact(unsafe { std::slice::from_raw_parts_mut(m.as_mut_ptr() as *mut u8, n * 4) }).unwrap();
+            r.read_exact(unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) }).unwrap();
+            g.m_f32.copy_from_slice_sync(&m);
+            g.v_f32.copy_from_slice_sync(&v);
+            r.read_exact(&mut lbuf).unwrap();
+            let ls_len = u64::from_le_bytes(lbuf) as usize;
+            if ls_len > 0 {
+                let mut lv = vec![0i32; ls_len];
+                r.read_exact(unsafe { std::slice::from_raw_parts_mut(lv.as_mut_ptr() as *mut u8, ls_len * 4) }).unwrap();
+                g.last_step.as_mut().expect("last_step missing").copy_from_slice_sync(&lv);
+            }
+            if let Some(ref mask) = g.active_mask {
+                mask.zero_async(stream);
+            }
+        }
+        for g in &mut self.muon_groups {
+            let mut b1 = [0u8; 8];
+            let mut b2 = [0u8; 8];
+            r.read_exact(&mut b1).unwrap();
+            r.read_exact(&mut b2).unwrap();
+            let n1 = u64::from_le_bytes(b1) as usize;
+            let n2 = u64::from_le_bytes(b2) as usize;
+            let mut mom = vec![0.0f32; n1];
+            let mut sm = vec![0.0f32; n2];
+            r.read_exact(unsafe { std::slice::from_raw_parts_mut(mom.as_mut_ptr() as *mut u8, n1 * 4) }).unwrap();
+            r.read_exact(unsafe { std::slice::from_raw_parts_mut(sm.as_mut_ptr() as *mut u8, n2 * 4) }).unwrap();
+            g.mom_f32.copy_from_slice_sync(&mom);
+            g.sec_mom_f32.copy_from_slice_sync(&sm);
+        }
+        stream.sync();
+    }
 }

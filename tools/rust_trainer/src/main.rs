@@ -15,8 +15,8 @@ mod cuda;
 mod model;
 mod optim;
 
-use cuda::{device_sync, mem_info_mib, CublasHandle, CudaStream, DeviceBuf};
-use model::{build_doc_ids, GptConfig, GptModel, OptimHyperparams};
+use cuda::{device_sync, mem_info_mib, CublasHandle, CublasLtHandle, CudaStream, DeviceBuf};
+use model::{build_doc_ids, CkptMeta, GptConfig, GptModel, OptimHyperparams, TrainRuntimeOpts};
 
 const B_REF: f64 = 524_288.0; // 2^19 reference batch size
 const L4_PEAK_BF16_FLOPS: f64 = 121e12;
@@ -34,16 +34,22 @@ struct Args {
     device_batch_size: usize,
     total_batch_size: usize,
     num_iterations: usize,
+    stop_after_step: Option<usize>,
     warmup_steps: usize,
     warmdown_ratio: f32,
     final_lr_frac: f32,
     eval_every: isize,
     eval_tokens: usize,
+    eval_shuffle_seed: i64,
     buffer_size: usize,
     shuffle_seed: i64,
     doc_mask: bool,
     zero_drop: bool,
     sparse_emb: bool,
+    fa25: bool,
+    fp8: bool,
+    fp8_head: bool,
+    fp8_fast_accum: bool,
     grad_clip: f32,
     weight_decay: f32,
     embedding_lr: f32,
@@ -54,6 +60,10 @@ struct Args {
     vocab_size: Option<usize>,
     bos_id: u32,
     init_seed: u64,
+    ckpt_dir: Option<PathBuf>,
+    save_every: usize,
+    resume: Option<PathBuf>,
+    init_from: Option<PathBuf>,
     parity_check: Option<PathBuf>,
     eval_parity: Option<PathBuf>,
     json_out: Option<PathBuf>,
@@ -74,16 +84,22 @@ impl Default for Args {
             device_batch_size: 8,
             total_batch_size: 65536,
             num_iterations: 150,
+            stop_after_step: None,
             warmup_steps: 20,
             warmdown_ratio: 0.65,
             final_lr_frac: 0.05,
             eval_every: 50,
             eval_tokens: 131072,
+            eval_shuffle_seed: -1,
             buffer_size: 5000,
             shuffle_seed: 42,
             doc_mask: false,
             zero_drop: false,
             sparse_emb: false,
+            fa25: true,
+            fp8: false,
+            fp8_head: true,
+            fp8_fast_accum: true,
             grad_clip: 1.0,
             weight_decay: 0.28,
             embedding_lr: 0.3,
@@ -94,6 +110,10 @@ impl Default for Args {
             vocab_size: None,
             bos_id: 0,
             init_seed: 42,
+            ckpt_dir: None,
+            save_every: 0,
+            resume: None,
+            init_from: None,
             parity_check: None,
             eval_parity: None,
             json_out: None,
@@ -116,11 +136,13 @@ fn parse_args() -> Args {
                 "mesosfer_train - Pure-Rust + CUDA Mesosfer Pretrainer\n\
                  Flags: --pretok-dir --tok-bytes-bin --depth --aspect-ratio --head-dim \
                  --n-kv-head --ve-layers --window-pattern --max-seq-len --device-batch-size \
-                 --total-batch-size --num-iterations --warmup-steps --warmdown-ratio \
-                 --final-lr-frac --eval-every --eval-tokens --buffer-size --shuffle-seed \
-                 --doc-mask <0|1> --zero-drop <0|1> --sparse-emb <0|1> --grad-clip \
+                 --total-batch-size --num-iterations --stop-after-step --warmup-steps --warmdown-ratio \
+                 --final-lr-frac --eval-every --eval-tokens --eval-shuffle-seed --buffer-size --shuffle-seed \
+                 --doc-mask <0|1> --zero-drop <0|1> --sparse-emb <0|1> --fa25 <0|1> \
+                 --fp8 <0|1> --fp8-head <0|1> --fp8-fast-accum <0|1> --grad-clip \
                  --weight-decay --embedding-lr --unembedding-lr --matrix-lr --scalar-lr \
                  --target-param-data-ratio --vocab-size --bos-id --init-seed \
+                 --ckpt-dir <dir> --save-every <N> --resume <dir> --init-from <dir> \
                  --parity-check <file> --eval-parity <file> --json-out <file>"
             );
             std::process::exit(0);
@@ -148,16 +170,22 @@ fn parse_args() -> Args {
             "--device-batch-size" => args.device_batch_size = val.parse().unwrap(),
             "--total-batch-size" => args.total_batch_size = val.parse().unwrap(),
             "--num-iterations" => args.num_iterations = val.parse().unwrap(),
+            "--stop-after-step" => args.stop_after_step = Some(val.parse().unwrap()),
             "--warmup-steps" => args.warmup_steps = val.parse().unwrap(),
             "--warmdown-ratio" => args.warmdown_ratio = val.parse().unwrap(),
             "--final-lr-frac" => args.final_lr_frac = val.parse().unwrap(),
             "--eval-every" => args.eval_every = val.parse().unwrap(),
             "--eval-tokens" => args.eval_tokens = val.parse().unwrap(),
+            "--eval-shuffle-seed" => args.eval_shuffle_seed = val.parse().unwrap(),
             "--buffer-size" => args.buffer_size = val.parse().unwrap(),
             "--shuffle-seed" => args.shuffle_seed = val.parse().unwrap(),
             "--doc-mask" => args.doc_mask = parse_bool_flag(&val),
             "--zero-drop" => args.zero_drop = parse_bool_flag(&val),
             "--sparse-emb" => args.sparse_emb = parse_bool_flag(&val),
+            "--fa25" => args.fa25 = parse_bool_flag(&val),
+            "--fp8" => args.fp8 = parse_bool_flag(&val),
+            "--fp8-head" => args.fp8_head = parse_bool_flag(&val),
+            "--fp8-fast-accum" => args.fp8_fast_accum = parse_bool_flag(&val),
             "--grad-clip" => args.grad_clip = val.parse().unwrap(),
             "--weight-decay" => args.weight_decay = val.parse().unwrap(),
             "--embedding-lr" => args.embedding_lr = val.parse().unwrap(),
@@ -168,6 +196,10 @@ fn parse_args() -> Args {
             "--vocab-size" => args.vocab_size = Some(val.parse().unwrap()),
             "--bos-id" => args.bos_id = val.parse().unwrap(),
             "--init-seed" => args.init_seed = val.parse().unwrap(),
+            "--ckpt-dir" => args.ckpt_dir = Some(PathBuf::from(val)),
+            "--save-every" => args.save_every = val.parse().unwrap(),
+            "--resume" => args.resume = Some(PathBuf::from(val)),
+            "--init-from" => args.init_from = Some(PathBuf::from(val)),
             "--parity-check" => args.parity_check = Some(PathBuf::from(val)),
             "--eval-parity" => args.eval_parity = Some(PathBuf::from(val)),
             "--json-out" => args.json_out = Some(PathBuf::from(val)),
@@ -240,6 +272,7 @@ fn evaluate_bpb(
     b: usize,
     t: usize,
     buffer_size: usize,
+    eval_shuffle_seed: i64,
     cublas: &CublasHandle,
     stream: &CudaStream,
 ) -> f64 {
@@ -255,7 +288,7 @@ fn evaluate_bpb(
         1,
         4,
         buffer_size,
-        42,
+        eval_shuffle_seed,
     )
     .expect("create validation PretokDataLoader");
     let mut raw = vec![0i32; b * (t + 1)];
@@ -307,6 +340,7 @@ fn main() {
     let args = parse_args();
     let stream = CudaStream::new(false);
     let cublas = CublasHandle::new(&stream);
+    let cublas_lt = CublasLtHandle::new(args.fp8);
 
     // Resolve vocabulary size from Pattern C pretok metadata or explicit CLI flag
     let (vocab_real, bos_token_id) = if let Some(ref pdir) = args.pretok_dir {
@@ -375,15 +409,21 @@ fn main() {
         weight_decay: weight_decay_scaled,
         batch_lr_scale,
     };
+    let rt = TrainRuntimeOpts {
+        use_fa25: args.fa25,
+        use_fp8: args.fp8,
+        use_fp8_head: args.fp8_head,
+        fp8_fast_accum: args.fp8_fast_accum,
+    };
 
-    let mut model = GptModel::new(cfg.clone(), args.device_batch_size, &hp, &stream);
+    let mut model = GptModel::new(cfg.clone(), args.device_batch_size, &hp, rt, &stream);
 
     if let Some(ref ppath) = args.parity_check {
         println!(
-            "Running Golden Oracle Parity Check ({:?}, doc_mask={})",
-            ppath, args.doc_mask
+            "Running Golden Oracle Parity Check ({:?}, doc_mask={}, fa25={}, fp8={})",
+            ppath, args.doc_mask, rt.use_fa25, rt.use_fp8
         );
-        model.run_parity_check(ppath, args.doc_mask, bos_token_id, &cublas, &stream);
+        model.run_parity_check(ppath, args.doc_mask, bos_token_id, &cublas, &cublas_lt, &stream);
         if args.eval_parity.is_none() {
             return;
         }
@@ -422,8 +462,9 @@ fn main() {
     let flops_per_token = cfg.estimate_flops_per_token();
 
     println!(
-        "[MESOSFER RUST+CUDA] depth={} n_embd={} n_head={} n_kv_head={} ve_layers={} window={} \
-         vocab={}({}) params={:.2}M scaling={:.2}M flops/tok={:.3e} accum={} doc_mask={} zero_drop={} sparse_emb={}",
+        "[MESOSFER RUST+CUDA v3] depth={} n_embd={} n_head={} n_kv_head={} ve_layers={} window={} \
+         vocab={}({}) params={:.2}M scaling={:.2}M flops/tok={:.3e} accum={} doc_mask={} zero_drop={} sparse_emb={} \
+         fa25={} fp8={} fp8_head={} fp8_fa={}",
         cfg.n_layer,
         cfg.n_embd,
         cfg.n_head,
@@ -439,14 +480,51 @@ fn main() {
         args.doc_mask,
         args.zero_drop,
         args.sparse_emb,
+        rt.use_fa25,
+        rt.use_fp8,
+        rt.use_fp8_head,
+        rt.fp8_fast_accum,
     );
 
-    model.init_weights(args.init_seed, &stream);
+    assert!(
+        !(args.resume.is_some() && args.init_from.is_some()),
+        "Specify at most one of --resume and --init-from"
+    );
+    let end_step = args
+        .stop_after_step
+        .unwrap_or(args.num_iterations)
+        .min(args.num_iterations);
+    let mut start_step = 0usize;
+    let mut total_training_time = 0.0f64;
+    let mut wall_train_s = 0.0f64;
+    let mut min_val_bpb = f64::INFINITY;
+    let mut smooth_loss = 0.0f64;
+    let mut resume_loader_state: Option<Vec<u8>> = None;
+
+    if let Some(ref res_dir) = args.resume {
+        let (meta, lstate) = model.load_checkpoint_resume(res_dir, &stream);
+        start_step = meta.step;
+        min_val_bpb = meta.min_val_bpb;
+        total_training_time = meta.total_training_time;
+        wall_train_s = meta.wall_train_s;
+        smooth_loss = meta.smooth_loss;
+        resume_loader_state = lstate;
+        println!(
+            "[RESUME] step={} end_step={} min_val_bpb={:.6} from {:?}",
+            start_step, end_step, min_val_bpb, res_dir
+        );
+    } else if let Some(ref init_dir) = args.init_from {
+        model.load_weights_only(init_dir, &stream);
+        println!("[INIT-FROM] Loaded weights from {:?} starting step=0", init_dir);
+    } else {
+        model.init_weights(args.init_seed, &stream);
+    }
     let mut peak_vram_mib = mem_info_mib().0;
 
     // Spawn overlapped Rust CPU PretokDataLoader prefetch thread
-    let total_micro_batches = args.num_iterations * grad_accum_steps;
-    let (tx, rx) = mpsc::sync_channel::<(Vec<i32>, Vec<i32>, Option<Vec<u16>>)>(2);
+    let rem_steps = end_step.saturating_sub(start_step);
+    let total_micro_batches = rem_steps * grad_accum_steps;
+    let (tx, rx) = mpsc::sync_channel::<(Vec<i32>, Vec<i32>, Option<Vec<u16>>, Option<Vec<u8>>)>(2);
     let loader_dir = pretok_dir.clone();
     let b_sz = args.device_batch_size;
     let t_sz = args.max_seq_len;
@@ -454,6 +532,8 @@ fn main() {
     let shuf_seed = args.shuffle_seed;
     let zero_drop = args.zero_drop;
     let doc_mask = args.doc_mask;
+    let has_ckpt = args.ckpt_dir.is_some();
+    let save_every = args.save_every;
     let loader_handle = thread::spawn(move || {
         let mut loader = PretokDataLoader::new(
             &loader_dir,
@@ -469,8 +549,11 @@ fn main() {
             shuf_seed,
         )
         .expect("spawn train PretokDataLoader");
+        if let Some(ref ls) = resume_loader_state {
+            loader.import_state(ls).expect("import PretokDataLoader state");
+        }
         let mut raw = vec![0i32; b_sz * (t_sz + 1)];
-        for _ in 0..total_micro_batches {
+        for mb_idx in 0..total_micro_batches {
             if zero_drop {
                 loader
                     .fill_next_batch_zero_drop_i32(&mut raw)
@@ -488,27 +571,34 @@ fn main() {
             } else {
                 None
             };
-            if tx.send((idx, tgt, docs)).is_err() {
+            let state_snap = if has_ckpt && ((mb_idx + 1) % grad_accum_steps == 0) {
+                let done_step = start_step + (mb_idx / grad_accum_steps) + 1;
+                if (save_every > 0 && done_step % save_every == 0) || done_step == end_step {
+                    Some(loader.export_state())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if tx.send((idx, tgt, docs, state_snap)).is_err() {
                 break;
             }
         }
     });
 
-    let mut total_training_time = 0.0f64;
-    let mut wall_train_s = 0.0f64;
     let mut steady_times = Vec::new();
     let mut val_bpb_history: Vec<EvalPoint> = Vec::new();
-    let mut step_logs: Vec<StepLog> = Vec::with_capacity(args.num_iterations);
-    let mut min_val_bpb = f64::INFINITY;
+    let mut step_logs: Vec<StepLog> = Vec::with_capacity(rem_steps);
     let mut final_val_bpb = f64::INFINITY;
-    let mut smooth_loss = 0.0f64;
     let ema_beta = 0.9f64;
 
-    for step in 0..=args.num_iterations {
-        let last_step = step == args.num_iterations;
+    for step in start_step..=end_step {
+        let last_step = step == end_step;
+        let force_resume_eval = start_step > 0 && step == start_step && !last_step;
         if args.eval_every > 0
             && tok_bytes_dev.is_some()
-            && (last_step || (step as isize) % args.eval_every == 0)
+            && (last_step || force_resume_eval || (step as isize) % args.eval_every == 0)
         {
             let tb_dev = tok_bytes_dev.as_ref().unwrap();
             device_sync("pre_eval");
@@ -520,6 +610,7 @@ fn main() {
                 args.device_batch_size,
                 args.max_seq_len,
                 args.buffer_size,
+                args.eval_shuffle_seed,
                 &cublas,
                 &stream,
             );
@@ -548,14 +639,19 @@ fn main() {
         model.opt.zero_grads(args.sparse_emb, &stream);
 
         let mut step_loss = 0.0f32;
+        let mut step_loader_state: Option<Vec<u8>> = None;
         for _micro in 0..grad_accum_steps {
-            let (idx, tgt, doc_ids) = rx.recv().expect("receive batch from PretokDataLoader");
+            let (idx, tgt, doc_ids, lstate) = rx.recv().expect("receive batch from PretokDataLoader");
+            if lstate.is_some() {
+                step_loader_state = lstate;
+            }
             let micro_loss = model.forward_backward_micro(
                 &idx,
                 &tgt,
                 doc_ids.as_deref(),
                 grad_accum_steps,
                 &cublas,
+                &cublas_lt,
                 &stream,
             );
             step_loss += micro_loss / (grad_accum_steps as f32);
@@ -577,6 +673,7 @@ fn main() {
                 .opt
                 .step(lrm, muon_mom, muon_wd, args.sparse_emb, &cublas, &stream);
             model.sync_scalars_to_host();
+            model.sync_fp8_weights(&stream);
         } else {
             println!("WARNING Step {:05}: non-finite gradient or loss, skipping step", step);
             model.opt.zero_grads(args.sparse_emb, &stream);
@@ -593,7 +690,7 @@ fn main() {
         if step > 10 {
             total_training_time += dt;
         }
-        if step >= 10 {
+        if step >= start_step + 10 || (start_step > 0 && step >= start_step + 2) {
             steady_times.push(dt);
         }
 
@@ -603,7 +700,7 @@ fn main() {
         let flops_per_sec = flops_per_token * tok_per_s;
         let mfu_pct = 100.0 * flops_per_sec / L4_PEAK_BF16_FLOPS;
 
-        if step % 10 == 0 || step + 1 == args.num_iterations {
+        if step % 10 == 0 || step + 1 == end_step {
             println!(
                 "step {:05}/{} ({:.2}%) | loss: {:.6} | lrm: {:.2} | dt: {:.2}ms | tok/sec: {:.0} | mfu: {:.2}% | total time: {:.2}m",
                 step,
@@ -624,12 +721,35 @@ fn main() {
             tok_per_s,
             mfu_pct,
         });
+
+        let done_step = step + 1;
+        if let Some(ref cdir) = args.ckpt_dir {
+            if (args.save_every > 0 && done_step % args.save_every == 0) || done_step == end_step {
+                let sname = format!("step_{:06}", done_step);
+                let sdir = cdir.join(&sname);
+                std::fs::create_dir_all(cdir).expect("create ckpt root");
+                device_sync("pre_ckpt");
+                model.save_checkpoint(
+                    &sdir,
+                    &CkptMeta {
+                        step: done_step,
+                        min_val_bpb,
+                        total_training_time,
+                        wall_train_s,
+                        smooth_loss,
+                    },
+                    step_loader_state.as_deref(),
+                );
+                let _ = std::fs::write(cdir.join("latest.txt"), format!("{}\n", sname));
+                println!("[CKPT] Saved {}", sdir.display());
+            }
+        }
     }
 
     let _ = loader_handle.join();
 
     let steady_mean_dt = if steady_times.is_empty() {
-        wall_train_s / (args.num_iterations.max(1) as f64)
+        wall_train_s / (rem_steps.max(1) as f64)
     } else {
         steady_times.iter().sum::<f64>() / (steady_times.len() as f64)
     };
@@ -660,7 +780,7 @@ fn main() {
             peak_vram_mib,
             min_val_bpb,
             final_val_bpb,
-            smooth_loss / (1.0 - ema_beta.powi(args.num_iterations.max(1) as i32)),
+            smooth_loss / (1.0 - ema_beta.powi(end_step.max(1) as i32)),
             &val_bpb_history,
             &step_logs,
         );
@@ -703,7 +823,8 @@ fn write_json_summary(
          \"ve_layers\": {}, \"window_pattern\": \"{}\", \"vocab_real\": {}, \"vocab_pad\": {}, \
          \"total_params\": {}, \"scaling_params\": {}, \"flops_per_token\": {:.2}, \
          \"max_seq_len\": {}, \"device_batch_size\": {}, \"total_batch_size\": {}, \"grad_accum_steps\": {}, \
-         \"num_iterations\": {}, \"warmup_steps\": {}, \"doc_mask\": {}, \"zero_drop\": {}, \"sparse_emb\": {}\n  }},\n",
+         \"num_iterations\": {}, \"warmup_steps\": {}, \"doc_mask\": {}, \"zero_drop\": {}, \"sparse_emb\": {}, \
+         \"fa25\": {}, \"fp8\": {}, \"fp8_head\": {}, \"fp8_fast_accum\": {}, \"eval_shuffle_seed\": {}\n  }},\n",
         cfg.n_layer,
         args.aspect_ratio,
         cfg.n_embd,
@@ -725,6 +846,11 @@ fn write_json_summary(
         args.doc_mask,
         args.zero_drop,
         args.sparse_emb,
+        args.fa25,
+        args.fp8,
+        args.fp8_head,
+        args.fp8_fast_accum,
+        args.eval_shuffle_seed,
     ));
     s.push_str(&format!("  \"steady_tok_per_s\": {},\n", fmt_f64_json(steady_tok_per_s)));
     s.push_str(&format!("  \"steady_step_ms\": {},\n", fmt_f64_json(steady_step_ms)));

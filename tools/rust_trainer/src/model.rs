@@ -4,26 +4,28 @@
 #![allow(dead_code)]
 
 use crate::cuda::{
-    launch_add_bf16, launch_attn_delta_f32, launch_backout_bwd, launch_backout_fwd,
-    launch_emb_gather_bf16, launch_emb_scatter_add_f32, launch_f32_to_bf16,
-    launch_flash_attn_bwd_wmma, launch_flash_attn_fwd_wmma, launch_relu_sq_bwd_bf16,
-    launch_relu_sq_fwd_bf16, launch_resid_x0_blend_bwd, launch_resid_x0_blend_fwd,
-    launch_rmsnorm_bwd_bf16, launch_rmsnorm_fwd_bf16, launch_rope_qknorm_bwd,
-    launch_rope_qknorm_fwd, launch_smear_bwd, launch_smear_fwd, launch_softcap_ce_chunk,
-    launch_softcap_ce_eval_chunk, launch_ve_gate_add_fwd, launch_ve_gate_bwd, CublasHandle,
-    CudaStream, DeviceBuf,
+    launch_absmax_bf16, launch_add_bf16, launch_attn_delta_f32, launch_backout_bwd,
+    launch_backout_fwd, launch_emb_gather_bf16, launch_emb_scatter_add_f32, launch_f32_to_bf16,
+    launch_flash_attn_bwd_fa25, launch_flash_attn_bwd_wmma, launch_flash_attn_fwd_fa25,
+    launch_flash_attn_fwd_wmma, launch_quant_fp8_2d_t, launch_quant_fp8_row,
+    launch_relu_sq_bwd_bf16, launch_relu_sq_fwd_bf16, launch_resid_x0_blend_bwd,
+    launch_resid_x0_blend_fwd, launch_rmsnorm_bwd_bf16, launch_rmsnorm_fwd_bf16,
+    launch_rope_qknorm_bwd, launch_rope_qknorm_fwd, launch_smear_bwd, launch_smear_fwd,
+    launch_softcap_ce_chunk_bf16, launch_softcap_ce_eval_chunk_bf16, launch_transpose_u8_2d,
+    launch_ve_gate_add_fwd, launch_ve_gate_bwd, CublasHandle, CublasLtHandle, CudaStream,
+    DeviceBuf, CUDA_R_8F_E4M3, CUDA_R_8F_E5M2,
 };
 use crate::optim::{AdamWGroup, MuonAdamW, MuonGroup};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::raw::c_int;
 use std::path::Path;
 
 const PAD_VOCAB_TO: usize = 64;
 const QK_SCALE: f32 = 1.2;
-const CE_CHUNK_SIZE: usize = 1024;
+const CE_CHUNK_SIZE: usize = 2048;
 
 #[derive(Clone, Debug)]
 pub struct GptConfig {
@@ -230,7 +232,7 @@ struct Workspace {
     mlp_out: DeviceBuf<u16>,
     x_final_norm: DeviceBuf<u16>,
     final_inv_rms: DeviceBuf<f32>,
-    logits_f32: DeviceBuf<f32>,
+    logits_bf16: DeviceBuf<u16>,
     dlogits_bf16: DeviceBuf<u16>,
     loss_sum: DeviceBuf<f32>,
     eval_nats: DeviceBuf<f32>,
@@ -282,7 +284,7 @@ impl Workspace {
             mlp_out: DeviceBuf::alloc(bt * c),
             x_final_norm: DeviceBuf::alloc(bt * c),
             final_inv_rms: DeviceBuf::alloc(bt),
-            logits_f32: DeviceBuf::alloc(max_chunk * cfg.vocab_pad),
+            logits_bf16: DeviceBuf::alloc(max_chunk * cfg.vocab_pad),
             dlogits_bf16: DeviceBuf::alloc(max_chunk * cfg.vocab_pad),
             loss_sum: DeviceBuf::alloc(1),
             eval_nats: DeviceBuf::alloc(1),
@@ -351,12 +353,141 @@ pub struct OptimHyperparams {
     pub batch_lr_scale: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct TrainRuntimeOpts {
+    pub use_fa25: bool,
+    pub use_fp8: bool,
+    pub use_fp8_head: bool,
+    pub fp8_fast_accum: bool,
+}
+
+impl Default for TrainRuntimeOpts {
+    fn default() -> Self {
+        Self {
+            use_fa25: true,
+            use_fp8: false,
+            use_fp8_head: true,
+            fp8_fast_accum: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CkptMeta {
+    pub step: usize,
+    pub min_val_bpb: f64,
+    pub total_training_time: f64,
+    pub wall_train_s: f64,
+    pub smooth_loss: f64,
+}
+
+struct Fp8Weight {
+    w: DeviceBuf<u8>,
+    wt: DeviceBuf<u8>,
+    scale: DeviceBuf<f32>,
+    rows: usize,
+    cols: usize,
+}
+
+impl Fp8Weight {
+    fn new(rows: usize, cols: usize) -> Self {
+        Self {
+            w: DeviceBuf::alloc(rows * cols),
+            wt: DeviceBuf::alloc(rows * cols),
+            scale: DeviceBuf::alloc(1),
+            rows,
+            cols,
+        }
+    }
+
+    fn quantize_from_bf16(&mut self, src_bf16: *const u16, amax_tmp: &mut DeviceBuf<f32>, stream: &CudaStream) {
+        unsafe {
+            launch_absmax_bf16(src_bf16, amax_tmp.as_mut_ptr(), self.rows * self.cols, stream.raw);
+            launch_quant_fp8_2d_t(
+                src_bf16,
+                self.w.as_mut_ptr(),
+                self.wt.as_mut_ptr(),
+                amax_tmp.as_ptr(),
+                self.scale.as_mut_ptr(),
+                self.rows as c_int,
+                self.cols as c_int,
+                0,
+                stream.raw,
+            );
+        }
+    }
+}
+
+struct Fp8LayerWeights {
+    c_q: Fp8Weight,
+    c_k: Fp8Weight,
+    c_v: Fp8Weight,
+    attn_proj: Fp8Weight,
+    c_fc: Fp8Weight,
+    mlp_proj: Fp8Weight,
+}
+
+struct Fp8State {
+    layers: Vec<Fp8LayerWeights>,
+    lm_head: Option<Fp8Weight>,
+    a_fp8: DeviceBuf<u8>,
+    a_t_fp8: DeviceBuf<u8>,
+    b_fp8: DeviceBuf<u8>,
+    b_t_fp8: DeviceBuf<u8>,
+    amax_tmp: DeviceBuf<f32>,
+    scale_a: DeviceBuf<f32>,
+    scale_b: DeviceBuf<f32>,
+    dlogits_e5m2: Option<DeviceBuf<u8>>,
+    dlogits_t_e5m2: Option<DeviceBuf<u8>>,
+    dlogits_scale: Option<DeviceBuf<f32>>,
+}
+
+impl Fp8State {
+    fn new(cfg: &GptConfig, layers: &[LayerParamLocs], bt: usize, use_head: bool) -> Self {
+        let c = cfg.n_embd;
+        let max_chunk = CE_CHUNK_SIZE.min(bt);
+        let scratch = bt * 4 * c;
+        let lws = layers
+            .iter()
+            .map(|l| Fp8LayerWeights {
+                c_q: Fp8Weight::new(l.c_q.rows, l.c_q.cols),
+                c_k: Fp8Weight::new(l.c_k.rows, l.c_k.cols),
+                c_v: Fp8Weight::new(l.c_v.rows, l.c_v.cols),
+                attn_proj: Fp8Weight::new(l.attn_proj.rows, l.attn_proj.cols),
+                c_fc: Fp8Weight::new(l.c_fc.rows, l.c_fc.cols),
+                mlp_proj: Fp8Weight::new(l.mlp_proj.rows, l.mlp_proj.cols),
+            })
+            .collect();
+        let lm_head = if use_head {
+            Some(Fp8Weight::new(cfg.vocab_pad, c))
+        } else {
+            None
+        };
+        Self {
+            layers: lws,
+            lm_head,
+            a_fp8: DeviceBuf::alloc(scratch),
+            a_t_fp8: DeviceBuf::alloc(scratch),
+            b_fp8: DeviceBuf::alloc(scratch),
+            b_t_fp8: DeviceBuf::alloc(scratch),
+            amax_tmp: DeviceBuf::alloc(1),
+            scale_a: DeviceBuf::alloc(1),
+            scale_b: DeviceBuf::alloc(1),
+            dlogits_e5m2: if use_head { Some(DeviceBuf::alloc(max_chunk * cfg.vocab_pad)) } else { None },
+            dlogits_t_e5m2: if use_head { Some(DeviceBuf::alloc(max_chunk * cfg.vocab_pad)) } else { None },
+            dlogits_scale: if use_head { Some(DeviceBuf::alloc(1)) } else { None },
+        }
+    }
+}
+
 pub struct GptModel {
     pub cfg: GptConfig,
+    pub rt: TrainRuntimeOpts,
     pub opt: MuonAdamW,
     layers: Vec<LayerParamLocs>,
     activations: Vec<LayerActivations>,
     ws: Workspace,
+    fp8: Option<Fp8State>,
     lm_head_idx: usize,
     wte_idx: usize,
     resid_idx: usize,
@@ -377,6 +508,7 @@ impl GptModel {
         cfg: GptConfig,
         batch_size: usize,
         hp: &OptimHyperparams,
+        rt: TrainRuntimeOpts,
         stream: &CudaStream,
     ) -> Self {
         let c = cfg.n_embd;
@@ -551,6 +683,11 @@ impl GptModel {
             .map(|i| LayerActivations::new(bt, batch_size, cfg.sequence_len, &cfg, cfg.has_ve(i)))
             .collect();
         let ws = Workspace::new(batch_size, cfg.sequence_len, &cfg);
+        let fp8 = if rt.use_fp8 {
+            Some(Fp8State::new(&cfg, &layers, bt, rt.use_fp8_head))
+        } else {
+            None
+        };
         let (cos_dev, sin_dev) = precompute_rotary_bf16(cfg.sequence_len, d, stream);
         let window_sizes = cfg.window_sizes();
 
@@ -560,10 +697,12 @@ impl GptModel {
             smear_lambda_host: 0.0,
             backout_lambda_host: 0.2,
             cfg,
+            rt,
             opt,
             layers,
             activations,
             ws,
+            fp8,
             lm_head_idx,
             wte_idx,
             resid_idx,
@@ -573,6 +712,99 @@ impl GptModel {
             sin_dev,
             window_sizes,
         }
+    }
+
+    pub fn sync_fp8_weights(&mut self, stream: &CudaStream) {
+        let Some(ref mut fp8) = self.fp8 else {
+            return;
+        };
+        for (i, lp) in self.layers.iter().enumerate() {
+            let fl = &mut fp8.layers[i];
+            fl.c_q.quantize_from_bf16(muon_w_ptr(&self.opt, lp.c_q), &mut fp8.amax_tmp, stream);
+            fl.c_k.quantize_from_bf16(muon_w_ptr(&self.opt, lp.c_k), &mut fp8.amax_tmp, stream);
+            fl.c_v.quantize_from_bf16(muon_w_ptr(&self.opt, lp.c_v), &mut fp8.amax_tmp, stream);
+            fl.attn_proj.quantize_from_bf16(muon_w_ptr(&self.opt, lp.attn_proj), &mut fp8.amax_tmp, stream);
+            fl.c_fc.quantize_from_bf16(muon_w_ptr(&self.opt, lp.c_fc), &mut fp8.amax_tmp, stream);
+            fl.mlp_proj.quantize_from_bf16(muon_w_ptr(&self.opt, lp.mlp_proj), &mut fp8.amax_tmp, stream);
+        }
+        if let Some(ref mut lm_fp8) = fp8.lm_head {
+            let lm_bf16 = self.opt.adamw_groups[self.lm_head_idx]
+                .params_bf16
+                .as_ref()
+                .expect("lm_head bf16 cache missing")
+                .as_ptr();
+            lm_fp8.quantize_from_bf16(lm_bf16, &mut fp8.amax_tmp, stream);
+        }
+    }
+
+    pub fn save_checkpoint(&self, dir: &Path, meta: &CkptMeta, loader_state: Option<&[u8]>) {
+        let tmp = dir.with_extension("tmp");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tmp ckpt dir");
+        self.opt.save_weights(&tmp.join("weights.bin"));
+        self.opt.save_optim(&tmp.join("optim.bin"));
+        if let Some(ls) = loader_state {
+            let mut f = BufWriter::new(File::create(tmp.join("loader.bin")).expect("create loader.bin"));
+            f.write_all(ls).unwrap();
+            f.flush().unwrap();
+        }
+        let meta_txt = format!(
+            "step={}\nmin_val_bpb={:.12}\ntotal_training_time={:.12}\nwall_train_s={:.12}\nsmooth_loss={:.12}\ndepth={}\nvocab_real={}\nn_embd={}\nmax_seq_len={}\n",
+            meta.step,
+            meta.min_val_bpb,
+            meta.total_training_time,
+            meta.wall_train_s,
+            meta.smooth_loss,
+            self.cfg.n_layer,
+            self.cfg.vocab_real,
+            self.cfg.n_embd,
+            self.cfg.sequence_len,
+        );
+        std::fs::write(tmp.join("meta.txt"), meta_txt).expect("write meta.txt");
+        if dir.exists() {
+            std::fs::remove_dir_all(dir).expect("remove old ckpt dir");
+        }
+        std::fs::rename(&tmp, dir).expect("rename ckpt dir");
+    }
+
+    pub fn load_weights_only(&mut self, dir: &Path, stream: &CudaStream) {
+        self.opt.load_weights(&dir.join("weights.bin"), stream);
+        self.sync_scalars_to_host();
+        self.sync_fp8_weights(stream);
+        stream.sync();
+    }
+
+    pub fn load_checkpoint_resume(&mut self, dir: &Path, stream: &CudaStream) -> (CkptMeta, Option<Vec<u8>>) {
+        self.opt.load_weights(&dir.join("weights.bin"), stream);
+        self.opt.load_optim(&dir.join("optim.bin"), stream);
+        self.sync_scalars_to_host();
+        self.sync_fp8_weights(stream);
+        stream.sync();
+
+        let meta_str = std::fs::read_to_string(dir.join("meta.txt")).expect("read meta.txt");
+        let mut meta = CkptMeta::default();
+        meta.min_val_bpb = f64::INFINITY;
+        for line in meta_str.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k {
+                    "step" => meta.step = v.parse().unwrap(),
+                    "min_val_bpb" => meta.min_val_bpb = v.parse().unwrap_or(f64::INFINITY),
+                    "total_training_time" => meta.total_training_time = v.parse().unwrap_or(0.0),
+                    "wall_train_s" => meta.wall_train_s = v.parse().unwrap_or(0.0),
+                    "smooth_loss" => meta.smooth_loss = v.parse().unwrap_or(0.0),
+                    _ => {}
+                }
+            }
+        }
+        let loader_path = dir.join("loader.bin");
+        let loader_bytes = if loader_path.exists() {
+            let mut v = Vec::new();
+            File::open(loader_path).unwrap().read_to_end(&mut v).unwrap();
+            Some(v)
+        } else {
+            None
+        };
+        (meta, loader_bytes)
     }
 
     pub fn sync_scalars_to_host(&mut self) {
@@ -650,8 +882,9 @@ impl GptModel {
         self.opt.adamw_groups[self.smear_idx].params_f32.copy_from_slice_sync(&smear);
 
         self.opt.sync_all_bf16_caches(stream);
-        stream.sync();
         self.sync_scalars_to_host();
+        self.sync_fp8_weights(stream);
+        stream.sync();
     }
 
     pub fn forward_backward_micro(
@@ -661,6 +894,7 @@ impl GptModel {
         doc_ids_host: Option<&[u16]>,
         grad_accum_steps: usize,
         cublas: &CublasHandle,
+        cublas_lt: &CublasLtHandle,
         stream: &CudaStream,
     ) -> f32 {
         let b = self.ws.b;
@@ -749,27 +983,20 @@ impl GptModel {
                 );
             }
 
-            let wq = muon_w_ptr(&self.opt, lp.c_q);
-            let wk = muon_w_ptr(&self.opt, lp.c_k);
-            let wv = muon_w_ptr(&self.opt, lp.c_v);
-            let wproj = muon_w_ptr(&self.opt, lp.attn_proj);
-            let wfc = muon_w_ptr(&self.opt, lp.c_fc);
-            let wmlp_proj = muon_w_ptr(&self.opt, lp.mlp_proj);
-
-            cublas.gemm_row_bf16(
-                false, true, bt, hq * d, c, 1.0,
-                act.x_norm1.as_ptr(), c, wq, c, 0.0,
-                self.ws.qkv_bthd_q.as_mut_ptr() as *mut c_void, false, hq * d,
+            linear_fwd_helper(
+                &self.opt, self.rt, &mut self.fp8, false,
+                act.x_norm1.as_ptr(), lp.c_q, |fw| &fw.c_q, i,
+                self.ws.qkv_bthd_q.as_mut_ptr(), bt, hq * d, c, cublas, cublas_lt, stream,
             );
-            cublas.gemm_row_bf16(
-                false, true, bt, kv, c, 1.0,
-                act.x_norm1.as_ptr(), c, wk, c, 0.0,
-                self.ws.qkv_bthd_k.as_mut_ptr() as *mut c_void, false, kv,
+            linear_fwd_helper(
+                &self.opt, self.rt, &mut self.fp8, true,
+                act.x_norm1.as_ptr(), lp.c_k, |fw| &fw.c_k, i,
+                self.ws.qkv_bthd_k.as_mut_ptr(), bt, kv, c, cublas, cublas_lt, stream,
             );
-            cublas.gemm_row_bf16(
-                false, true, bt, kv, c, 1.0,
-                act.x_norm1.as_ptr(), c, wv, c, 0.0,
-                act.v_ve.as_mut_ptr() as *mut c_void, false, kv,
+            linear_fwd_helper(
+                &self.opt, self.rt, &mut self.fp8, true,
+                act.x_norm1.as_ptr(), lp.c_v, |fw| &fw.c_v, i,
+                act.v_ve.as_mut_ptr(), bt, kv, c, cublas, cublas_lt, stream,
             );
 
             if let (Some(ve_idx), Some(vg_ref), Some(ve_act), Some(ve_sig)) = (
@@ -824,21 +1051,34 @@ impl GptModel {
                     act.k_inv_rms.as_mut_ptr(),
                     b as c_int, t as c_int, hkv as c_int, d as c_int, QK_SCALE, stream.raw,
                 );
-                launch_flash_attn_fwd_wmma(
-                    act.q_rope.as_ptr(),
-                    act.k_rope.as_ptr(),
-                    act.v_ve.as_ptr(),
-                    doc_ptr,
-                    act.attn_o.as_mut_ptr(),
-                    act.lse.as_mut_ptr(),
-                    b as c_int, hq as c_int, hkv as c_int, t as c_int, d as c_int,
-                    win, scale, stream.raw,
-                );
+                if self.rt.use_fa25 {
+                    launch_flash_attn_fwd_fa25(
+                        act.q_rope.as_ptr(),
+                        act.k_rope.as_ptr(),
+                        act.v_ve.as_ptr(),
+                        doc_ptr,
+                        act.attn_o.as_mut_ptr(),
+                        act.lse.as_mut_ptr(),
+                        b as c_int, hq as c_int, hkv as c_int, t as c_int, d as c_int,
+                        win, scale, stream.raw,
+                    );
+                } else {
+                    launch_flash_attn_fwd_wmma(
+                        act.q_rope.as_ptr(),
+                        act.k_rope.as_ptr(),
+                        act.v_ve.as_ptr(),
+                        doc_ptr,
+                        act.attn_o.as_mut_ptr(),
+                        act.lse.as_mut_ptr(),
+                        b as c_int, hq as c_int, hkv as c_int, t as c_int, d as c_int,
+                        win, scale, stream.raw,
+                    );
+                }
             }
-            cublas.gemm_row_bf16(
-                false, true, bt, c, hq * d, 1.0,
-                act.attn_o.as_ptr(), hq * d, wproj, hq * d, 0.0,
-                self.ws.attn_proj_out.as_mut_ptr() as *mut c_void, false, c,
+            linear_fwd_helper(
+                &self.opt, self.rt, &mut self.fp8, false,
+                act.attn_o.as_ptr(), lp.attn_proj, |fw| &fw.attn_proj, i,
+                self.ws.attn_proj_out.as_mut_ptr(), bt, c, hq * d, cublas, cublas_lt, stream,
             );
             unsafe {
                 // x_cur = x_blend + attn_proj_out (note we keep x_cur for next block mid)
@@ -851,20 +1091,20 @@ impl GptModel {
                     bt as i64, c as i64, stream.raw,
                 );
             }
-            cublas.gemm_row_bf16(
-                false, true, bt, 4 * c, c, 1.0,
-                act.x_norm2.as_ptr(), c, wfc, c, 0.0,
-                act.mlp_pre.as_mut_ptr() as *mut c_void, false, 4 * c,
+            linear_fwd_helper(
+                &self.opt, self.rt, &mut self.fp8, false,
+                act.x_norm2.as_ptr(), lp.c_fc, |fw| &fw.c_fc, i,
+                act.mlp_pre.as_mut_ptr(), bt, 4 * c, c, cublas, cublas_lt, stream,
             );
             unsafe {
                 launch_relu_sq_fwd_bf16(
                     act.mlp_pre.as_ptr(), act.mlp_act.as_mut_ptr(), bt * 4 * c, stream.raw,
                 );
             }
-            cublas.gemm_row_bf16(
-                false, true, bt, c, 4 * c, 1.0,
-                act.mlp_act.as_ptr(), 4 * c, wmlp_proj, 4 * c, 0.0,
-                self.ws.mlp_out.as_mut_ptr() as *mut c_void, false, c,
+            linear_fwd_helper(
+                &self.opt, self.rt, &mut self.fp8, false,
+                act.mlp_act.as_ptr(), lp.mlp_proj, |fw| &fw.mlp_proj, i,
+                self.ws.mlp_out.as_mut_ptr(), bt, c, 4 * c, cublas, cublas_lt, stream,
             );
             unsafe {
                 launch_add_bf16(
@@ -938,32 +1178,90 @@ impl GptModel {
                     .as_ptr();
                 let lm_dw = self.opt.adamw_groups[self.lm_head_idx].grads_f32.as_mut_ptr();
 
-                cublas.gemm_row_bf16(
-                    false, true, m_c, v_pad, c, 1.0,
-                    x_c, c, lm_bf16, c, 0.0,
-                    self.ws.logits_f32.as_mut_ptr() as *mut c_void, true, v_pad,
-                );
-                launch_softcap_ce_chunk(
-                    self.ws.logits_f32.as_mut_ptr(),
-                    tgt_c,
-                    self.ws.dlogits_bf16.as_mut_ptr(),
-                    self.ws.loss_sum.as_mut_ptr(),
-                    m_c as c_int,
-                    v_real as c_int,
-                    v_pad as c_int,
-                    grad_scale,
-                    stream.raw,
-                );
-                cublas.gemm_row_bf16(
-                    false, false, m_c, c, v_pad, 1.0,
-                    self.ws.dlogits_bf16.as_ptr(), v_pad, lm_bf16, c, 0.0,
-                    dx_c as *mut c_void, false, c,
-                );
-                cublas.gemm_row_bf16(
-                    true, false, v_pad, c, m_c, 1.0,
-                    self.ws.dlogits_bf16.as_ptr(), v_pad, x_c, c, 1.0,
-                    lm_dw as *mut c_void, true, c,
-                );
+                if let (Some(ref mut fp8), true) = (&mut self.fp8, self.rt.use_fp8_head) {
+                    let dl_e5m2 = fp8.dlogits_e5m2.as_mut().unwrap();
+                    let dl_t_e5m2 = fp8.dlogits_t_e5m2.as_mut().unwrap();
+                    let dl_scale = fp8.dlogits_scale.as_mut().unwrap();
+                    let lm_fp8 = fp8.lm_head.as_ref().expect("lm_head fp8 missing");
+                    fp8_quant_2d(
+                        x_c,
+                        fp8.a_fp8.as_mut_ptr(),
+                        fp8.a_t_fp8.as_mut_ptr(),
+                        fp8.amax_tmp.as_mut_ptr(),
+                        fp8.scale_a.as_mut_ptr(),
+                        m_c,
+                        c,
+                        false,
+                        stream,
+                    );
+                    cublas_lt.gemm_row_fp8_tn(
+                        m_c, v_pad, c, 1.0,
+                        fp8.a_fp8.as_ptr(), CUDA_R_8F_E4M3, fp8.scale_a.as_ptr(),
+                        lm_fp8.w.as_ptr(), CUDA_R_8F_E4M3, lm_fp8.scale.as_ptr(),
+                        0.0, self.ws.logits_bf16.as_mut_ptr() as *mut c_void, false, self.rt.fp8_fast_accum, stream,
+                    );
+                    launch_softcap_ce_chunk_bf16(
+                        self.ws.logits_bf16.as_ptr(),
+                        tgt_c,
+                        std::ptr::null_mut(),
+                        dl_e5m2.as_mut_ptr(),
+                        dl_scale.as_mut_ptr(),
+                        self.ws.loss_sum.as_mut_ptr(),
+                        m_c as c_int,
+                        v_real as c_int,
+                        v_pad as c_int,
+                        grad_scale,
+                        stream.raw,
+                    );
+                    cublas_lt.gemm_row_fp8_tn(
+                        m_c, c, v_pad, 1.0,
+                        dl_e5m2.as_ptr(), CUDA_R_8F_E5M2, dl_scale.as_ptr(),
+                        lm_fp8.wt.as_ptr(), CUDA_R_8F_E4M3, lm_fp8.scale.as_ptr(),
+                        0.0, dx_c as *mut c_void, false, self.rt.fp8_fast_accum, stream,
+                    );
+                    launch_transpose_u8_2d(
+                        dl_e5m2.as_ptr(),
+                        dl_t_e5m2.as_mut_ptr(),
+                        m_c as c_int,
+                        v_pad as c_int,
+                        stream.raw,
+                    );
+                    cublas_lt.gemm_row_fp8_tn(
+                        v_pad, c, m_c, 1.0,
+                        dl_t_e5m2.as_ptr(), CUDA_R_8F_E5M2, dl_scale.as_ptr(),
+                        fp8.a_t_fp8.as_ptr(), CUDA_R_8F_E4M3, fp8.scale_a.as_ptr(),
+                        1.0, lm_dw as *mut c_void, true, self.rt.fp8_fast_accum, stream,
+                    );
+                } else {
+                    cublas.gemm_row_bf16(
+                        false, true, m_c, v_pad, c, 1.0,
+                        x_c, c, lm_bf16, c, 0.0,
+                        self.ws.logits_bf16.as_mut_ptr() as *mut c_void, false, v_pad,
+                    );
+                    launch_softcap_ce_chunk_bf16(
+                        self.ws.logits_bf16.as_ptr(),
+                        tgt_c,
+                        self.ws.dlogits_bf16.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        self.ws.loss_sum.as_mut_ptr(),
+                        m_c as c_int,
+                        v_real as c_int,
+                        v_pad as c_int,
+                        grad_scale,
+                        stream.raw,
+                    );
+                    cublas.gemm_row_bf16(
+                        false, false, m_c, c, v_pad, 1.0,
+                        self.ws.dlogits_bf16.as_ptr(), v_pad, lm_bf16, c, 0.0,
+                        dx_c as *mut c_void, false, c,
+                    );
+                    cublas.gemm_row_bf16(
+                        true, false, v_pad, c, m_c, 1.0,
+                        self.ws.dlogits_bf16.as_ptr(), v_pad, x_c, c, 1.0,
+                        lm_dw as *mut c_void, true, c,
+                    );
+                }
             }
             offset += m_c;
         }
@@ -1029,30 +1327,13 @@ impl GptModel {
             let x0l = self.x0_host[i];
             let win = self.window_sizes[i];
 
-            let wq = muon_w_ptr(&self.opt, lp.c_q);
-            let wk = muon_w_ptr(&self.opt, lp.c_k);
-            let wv = muon_w_ptr(&self.opt, lp.c_v);
-            let wproj = muon_w_ptr(&self.opt, lp.attn_proj);
-            let wfc = muon_w_ptr(&self.opt, lp.c_fc);
-            let wmlp_proj = muon_w_ptr(&self.opt, lp.mlp_proj);
-
-            let dwq = muon_dw_ptr(&mut self.opt, lp.c_q);
-            let dwk = muon_dw_ptr(&mut self.opt, lp.c_k);
-            let dwv = muon_dw_ptr(&mut self.opt, lp.c_v);
-            let dwproj = muon_dw_ptr(&mut self.opt, lp.attn_proj);
-            let dwfc = muon_dw_ptr(&mut self.opt, lp.c_fc);
-            let dwmlp_proj = muon_dw_ptr(&mut self.opt, lp.mlp_proj);
-
             // MLP backward (uses cached act.mlp_act directly — zero recompute)
-            cublas.gemm_row_bf16(
-                false, false, bt, 4 * c, c, 1.0,
-                self.ws.dx_cur.as_ptr(), c, wmlp_proj, 4 * c, 0.0,
-                self.ws.d_mlp_act.as_mut_ptr() as *mut c_void, false, 4 * c,
-            );
-            cublas.gemm_row_bf16(
-                true, false, c, 4 * c, bt, 1.0,
-                self.ws.dx_cur.as_ptr(), c, act.mlp_act.as_ptr(), 4 * c, 1.0,
-                dwmlp_proj as *mut c_void, true, 4 * c,
+            linear_bwd_helper(
+                &mut self.opt, self.rt, &mut self.fp8, false,
+                self.ws.dx_cur.as_ptr(), act.mlp_act.as_ptr(),
+                lp.mlp_proj, |fw| &fw.mlp_proj, i,
+                self.ws.d_mlp_act.as_mut_ptr(), std::ptr::null_mut(), false,
+                bt, c, 4 * c, cublas, cublas_lt, stream,
             );
             unsafe {
                 launch_relu_sq_bwd_bf16(
@@ -1063,15 +1344,12 @@ impl GptModel {
                     stream.raw,
                 );
             }
-            cublas.gemm_row_bf16(
-                false, false, bt, c, 4 * c, 1.0,
-                self.ws.d_mlp_pre.as_ptr(), 4 * c, wfc, c, 0.0,
-                self.ws.dx_norm.as_mut_ptr() as *mut c_void, false, c,
-            );
-            cublas.gemm_row_bf16(
-                true, false, 4 * c, c, bt, 1.0,
-                self.ws.d_mlp_pre.as_ptr(), 4 * c, act.x_norm2.as_ptr(), c, 1.0,
-                dwfc as *mut c_void, true, c,
+            linear_bwd_helper(
+                &mut self.opt, self.rt, &mut self.fp8, false,
+                self.ws.d_mlp_pre.as_ptr(), act.x_norm2.as_ptr(),
+                lp.c_fc, |fw| &fw.c_fc, i,
+                self.ws.dx_norm.as_mut_ptr(), std::ptr::null_mut(), false,
+                bt, 4 * c, c, cublas, cublas_lt, stream,
             );
             unsafe {
                 launch_rmsnorm_bwd_bf16(
@@ -1087,15 +1365,12 @@ impl GptModel {
             }
 
             // Attention backward (dx_cur now equals dL / d(x_mid))
-            cublas.gemm_row_bf16(
-                true, false, c, hq * d, bt, 1.0,
-                self.ws.dx_cur.as_ptr(), c, act.attn_o.as_ptr(), hq * d, 1.0,
-                dwproj as *mut c_void, true, hq * d,
-            );
-            cublas.gemm_row_bf16(
-                false, false, bt, hq * d, c, 1.0,
-                self.ws.dx_cur.as_ptr(), c, wproj, hq * d, 0.0,
-                self.ws.attn_proj_out.as_mut_ptr() as *mut c_void, false, hq * d,
+            linear_bwd_helper(
+                &mut self.opt, self.rt, &mut self.fp8, false,
+                self.ws.dx_cur.as_ptr(), act.attn_o.as_ptr(),
+                lp.attn_proj, |fw| &fw.attn_proj, i,
+                self.ws.attn_proj_out.as_mut_ptr(), std::ptr::null_mut(), false,
+                bt, c, hq * d, cublas, cublas_lt, stream,
             );
 
             self.ws.dq_f32.zero_async(stream);
@@ -1111,20 +1386,37 @@ impl GptModel {
                     d as c_int,
                     stream.raw,
                 );
-                launch_flash_attn_bwd_wmma(
-                    act.q_rope.as_ptr(),
-                    act.k_rope.as_ptr(),
-                    act.v_ve.as_ptr(),
-                    self.ws.attn_proj_out.as_ptr(),
-                    act.lse.as_ptr(),
-                    self.ws.delta_f32.as_ptr(),
-                    doc_ptr,
-                    self.ws.dq_f32.as_mut_ptr(),
-                    self.ws.dk_kv_f32.as_mut_ptr(),
-                    self.ws.dv_kv_f32.as_mut_ptr(),
-                    b as c_int, hq as c_int, hkv as c_int, t as c_int, d as c_int,
-                    win, scale, stream.raw,
-                );
+                if self.rt.use_fa25 {
+                    launch_flash_attn_bwd_fa25(
+                        act.q_rope.as_ptr(),
+                        act.k_rope.as_ptr(),
+                        act.v_ve.as_ptr(),
+                        self.ws.attn_proj_out.as_ptr(),
+                        act.lse.as_ptr(),
+                        self.ws.delta_f32.as_ptr(),
+                        doc_ptr,
+                        self.ws.dq_f32.as_mut_ptr(),
+                        self.ws.dk_kv_f32.as_mut_ptr(),
+                        self.ws.dv_kv_f32.as_mut_ptr(),
+                        b as c_int, hq as c_int, hkv as c_int, t as c_int, d as c_int,
+                        win, scale, stream.raw,
+                    );
+                } else {
+                    launch_flash_attn_bwd_wmma(
+                        act.q_rope.as_ptr(),
+                        act.k_rope.as_ptr(),
+                        act.v_ve.as_ptr(),
+                        self.ws.attn_proj_out.as_ptr(),
+                        act.lse.as_ptr(),
+                        self.ws.delta_f32.as_ptr(),
+                        doc_ptr,
+                        self.ws.dq_f32.as_mut_ptr(),
+                        self.ws.dk_kv_f32.as_mut_ptr(),
+                        self.ws.dv_kv_f32.as_mut_ptr(),
+                        b as c_int, hq as c_int, hkv as c_int, t as c_int, d as c_int,
+                        win, scale, stream.raw,
+                    );
+                }
                 launch_f32_to_bf16(
                     self.ws.dq_f32.as_ptr(), self.ws.dq_bhtd.as_mut_ptr(), b * hq * t * d, stream.raw,
                 );
@@ -1146,35 +1438,26 @@ impl GptModel {
                 );
             }
 
-            cublas.gemm_row_bf16(
-                false, false, bt, c, hq * d, 1.0,
-                self.ws.dq_bthd.as_ptr(), hq * d, wq, c, 0.0,
-                self.ws.dx_norm.as_mut_ptr() as *mut c_void, false, c,
+            linear_bwd_helper(
+                &mut self.opt, self.rt, &mut self.fp8, false,
+                self.ws.dq_bthd.as_ptr(), act.x_norm1.as_ptr(),
+                lp.c_q, |fw| &fw.c_q, i,
+                self.ws.dx_norm.as_mut_ptr(), std::ptr::null_mut(), false,
+                bt, hq * d, c, cublas, cublas_lt, stream,
             );
-            cublas.gemm_row_bf16(
-                true, false, hq * d, c, bt, 1.0,
-                self.ws.dq_bthd.as_ptr(), hq * d, act.x_norm1.as_ptr(), c, 1.0,
-                dwq as *mut c_void, true, c,
+            linear_bwd_helper(
+                &mut self.opt, self.rt, &mut self.fp8, true,
+                self.ws.dk_bthd.as_ptr(), act.x_norm1.as_ptr(),
+                lp.c_k, |fw| &fw.c_k, i,
+                self.ws.dx_norm.as_mut_ptr(), self.ws.dx_tmp.as_mut_ptr(), true,
+                bt, kv, c, cublas, cublas_lt, stream,
             );
-            cublas.gemm_row_bf16(
-                false, false, bt, c, kv, 1.0,
-                self.ws.dk_bthd.as_ptr(), kv, wk, c, 1.0,
-                self.ws.dx_norm.as_mut_ptr() as *mut c_void, false, c,
-            );
-            cublas.gemm_row_bf16(
-                true, false, kv, c, bt, 1.0,
-                self.ws.dk_bthd.as_ptr(), kv, act.x_norm1.as_ptr(), c, 1.0,
-                dwk as *mut c_void, true, c,
-            );
-            cublas.gemm_row_bf16(
-                false, false, bt, c, kv, 1.0,
-                self.ws.dv_bthd.as_ptr(), kv, wv, c, 1.0,
-                self.ws.dx_norm.as_mut_ptr() as *mut c_void, false, c,
-            );
-            cublas.gemm_row_bf16(
-                true, false, kv, c, bt, 1.0,
-                self.ws.dv_bthd.as_ptr(), kv, act.x_norm1.as_ptr(), c, 1.0,
-                dwv as *mut c_void, true, c,
+            linear_bwd_helper(
+                &mut self.opt, self.rt, &mut self.fp8, true,
+                self.ws.dv_bthd.as_ptr(), act.x_norm1.as_ptr(),
+                lp.c_v, |fw| &fw.c_v, i,
+                self.ws.dx_norm.as_mut_ptr(), self.ws.dx_tmp.as_mut_ptr(), true,
+                bt, kv, c, cublas, cublas_lt, stream,
             );
 
             if let (Some(ve_idx), Some(vg_ref), Some(ve_act), Some(ve_sig)) = (
@@ -1434,16 +1717,29 @@ impl GptModel {
                     act.k_rope.as_mut_ptr(), act.k_inv_rms.as_mut_ptr(),
                     b as c_int, t as c_int, hkv as c_int, d as c_int, QK_SCALE, stream.raw,
                 );
-                launch_flash_attn_fwd_wmma(
-                    act.q_rope.as_ptr(),
-                    act.k_rope.as_ptr(),
-                    act.v_ve.as_ptr(),
-                    doc_ptr,
-                    act.attn_o.as_mut_ptr(),
-                    act.lse.as_mut_ptr(),
-                    b as c_int, hq as c_int, hkv as c_int, t as c_int, d as c_int,
-                    win, scale, stream.raw,
-                );
+                if self.rt.use_fa25 {
+                    launch_flash_attn_fwd_fa25(
+                        act.q_rope.as_ptr(),
+                        act.k_rope.as_ptr(),
+                        act.v_ve.as_ptr(),
+                        doc_ptr,
+                        act.attn_o.as_mut_ptr(),
+                        act.lse.as_mut_ptr(),
+                        b as c_int, hq as c_int, hkv as c_int, t as c_int, d as c_int,
+                        win, scale, stream.raw,
+                    );
+                } else {
+                    launch_flash_attn_fwd_wmma(
+                        act.q_rope.as_ptr(),
+                        act.k_rope.as_ptr(),
+                        act.v_ve.as_ptr(),
+                        doc_ptr,
+                        act.attn_o.as_mut_ptr(),
+                        act.lse.as_mut_ptr(),
+                        b as c_int, hq as c_int, hkv as c_int, t as c_int, d as c_int,
+                        win, scale, stream.raw,
+                    );
+                }
             }
             cublas.gemm_row_bf16(
                 false, true, bt, c, hq * d, 1.0,
@@ -1519,10 +1815,10 @@ impl GptModel {
                 cublas.gemm_row_bf16(
                     false, true, m_c, v_pad, c, 1.0,
                     x_c, c, lm_bf16, c, 0.0,
-                    self.ws.logits_f32.as_mut_ptr() as *mut c_void, true, v_pad,
+                    self.ws.logits_bf16.as_mut_ptr() as *mut c_void, false, v_pad,
                 );
-                launch_softcap_ce_eval_chunk(
-                    self.ws.logits_f32.as_ptr(),
+                launch_softcap_ce_eval_chunk_bf16(
+                    self.ws.logits_bf16.as_ptr(),
                     tgt_c,
                     tok_bytes_dev.as_ptr(),
                     self.ws.eval_nats.as_mut_ptr(),
@@ -1546,6 +1842,7 @@ impl GptModel {
         use_doc_mask: bool,
         bos_token_id: u32,
         cublas: &CublasHandle,
+        cublas_lt: &CublasLtHandle,
         stream: &CudaStream,
     ) {
         let mut r = BufReader::new(File::open(path).expect("open parity_ref.bin"));
@@ -1588,16 +1885,20 @@ impl GptModel {
             doc_ids.as_deref(),
             1,
             cublas,
+            cublas_lt,
             stream,
         );
         stream.sync();
 
+        let max_loss_diff = if self.rt.use_fp8 { 5e-2 } else { 5e-3 };
+        let min_grad_cos = if self.rt.use_fp8 { 0.95 } else { 0.999 };
+        let min_step_cos = if self.rt.use_fp8 { 0.99 } else { 0.9999 };
         let loss_diff = (loss_rust - loss_ref).abs();
         println!(
-            "[PARITY] loss_ref={:.6} loss_rust={:.6} |diff|={:.6e}",
-            loss_ref, loss_rust, loss_diff
+            "[PARITY] loss_ref={:.6} loss_rust={:.6} |diff|={:.6e} (fp8={})",
+            loss_ref, loss_rust, loss_diff, self.rt.use_fp8
         );
-        assert!(loss_diff < 5e-3, "loss diff exceeded 5e-3: {}", loss_diff);
+        assert!(loss_diff < max_loss_diff, "loss diff exceeded {}: {}", max_loss_diff, loss_diff);
 
         let mut grad_fail = Vec::new();
         let grads_rust = self.dump_grad_snapshot();
@@ -1612,7 +1913,7 @@ impl GptModel {
             if gr.len() <= 4 {
                 println!("         rust={:?} ref={:?}", gr, go);
             }
-            if cos <= 0.999 {
+            if cos <= min_grad_cos {
                 grad_fail.push(format!("{}: cos={:.6}", name, cos));
             }
         }
@@ -1620,6 +1921,7 @@ impl GptModel {
         let (_gnorm, ok) = self.opt.clip_grads(grad_clip, stream);
         assert!(ok, "NaN grad norm in parity check");
         self.opt.step(lrm, muon_mom, muon_wd, false, cublas, stream);
+        self.sync_fp8_weights(stream);
         stream.sync();
 
         let mut step_fail = Vec::new();
@@ -1631,7 +1933,7 @@ impl GptModel {
         {
             let cos = cosine_sim(pr, po);
             println!("  [STEP] {:22} len={:7} cos={:.6}", name, pr.len(), cos);
-            if cos <= 0.9999 {
+            if cos <= min_step_cos {
                 step_fail.push(format!("{}: cos={:.6}", name, cos));
             }
         }
@@ -1772,8 +2074,9 @@ impl GptModel {
             g.params_f32.copy_from_slice_sync(buf);
         }
         self.opt.sync_all_bf16_caches(stream);
-        stream.sync();
         self.sync_scalars_to_host();
+        self.sync_fp8_weights(stream);
+        stream.sync();
     }
 
     fn dump_grad_snapshot(&self) -> Vec<(String, Vec<f32>)> {
@@ -1988,4 +2291,240 @@ fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
         return 0.0;
     }
     dot / (na.sqrt() * nb.sqrt())
+}
+
+fn fp8_quant_row(
+    src: *const u16,
+    dst: *mut u8,
+    amax_tmp: *mut f32,
+    scale_out: *mut f32,
+    elems: usize,
+    is_e5m2: bool,
+    stream: &CudaStream,
+) {
+    unsafe {
+        launch_absmax_bf16(src, amax_tmp, elems, stream.raw);
+        launch_quant_fp8_row(src, dst, amax_tmp, scale_out, elems, if is_e5m2 { 1 } else { 0 }, stream.raw);
+    }
+}
+
+fn fp8_quant_2d(
+    src: *const u16,
+    dst_row: *mut u8,
+    dst_t: *mut u8,
+    amax_tmp: *mut f32,
+    scale_out: *mut f32,
+    rows: usize,
+    cols: usize,
+    is_e5m2: bool,
+    stream: &CudaStream,
+) {
+    unsafe {
+        launch_absmax_bf16(src, amax_tmp, rows * cols, stream.raw);
+        launch_quant_fp8_2d_t(
+            src,
+            dst_row,
+            dst_t,
+            amax_tmp,
+            scale_out,
+            rows as c_int,
+            cols as c_int,
+            if is_e5m2 { 1 } else { 0 },
+            stream.raw,
+        );
+    }
+}
+
+fn linear_fwd_helper(
+    opt: &MuonAdamW,
+    rt: TrainRuntimeOpts,
+    fp8_opt: &mut Option<Fp8State>,
+    use_cached_a: bool,
+    x_bf16: *const u16,
+    m_ref: MatrixRef,
+    fw_fn: fn(&Fp8LayerWeights) -> &Fp8Weight,
+    layer_idx: usize,
+    out_bf16: *mut u16,
+    m: usize,
+    n: usize,
+    k: usize,
+    cublas: &CublasHandle,
+    cublas_lt: &CublasLtHandle,
+    stream: &CudaStream,
+) {
+    if let Some(ref mut fp8) = *fp8_opt {
+        if !use_cached_a {
+            fp8_quant_row(
+                x_bf16,
+                fp8.a_fp8.as_mut_ptr(),
+                fp8.amax_tmp.as_mut_ptr(),
+                fp8.scale_a.as_mut_ptr(),
+                m * k,
+                false,
+                stream,
+            );
+        }
+        let fw = fw_fn(&fp8.layers[layer_idx]);
+        cublas_lt.gemm_row_fp8_tn(
+            m,
+            n,
+            k,
+            1.0,
+            fp8.a_fp8.as_ptr(),
+            CUDA_R_8F_E4M3,
+            fp8.scale_a.as_ptr(),
+            fw.w.as_ptr(),
+            CUDA_R_8F_E4M3,
+            fw.scale.as_ptr(),
+            0.0,
+            out_bf16 as *mut c_void,
+            false,
+            rt.fp8_fast_accum,
+            stream,
+        );
+    } else {
+        cublas.gemm_row_bf16(
+            false,
+            true,
+            m,
+            n,
+            k,
+            1.0,
+            x_bf16,
+            k,
+            muon_w_ptr(opt, m_ref),
+            k,
+            0.0,
+            out_bf16 as *mut c_void,
+            false,
+            n,
+        );
+    }
+}
+
+fn linear_bwd_helper(
+    opt: &mut MuonAdamW,
+    rt: TrainRuntimeOpts,
+    fp8_opt: &mut Option<Fp8State>,
+    use_cached_xt: bool,
+    dy_bf16: *const u16,
+    x_bf16: *const u16,
+    m_ref: MatrixRef,
+    fw_fn: fn(&Fp8LayerWeights) -> &Fp8Weight,
+    layer_idx: usize,
+    dx_out_bf16: *mut u16,
+    dx_scratch_bf16: *mut u16,
+    accum_dx: bool,
+    m_bt: usize,
+    n_out: usize,
+    k_in: usize,
+    cublas: &CublasHandle,
+    cublas_lt: &CublasLtHandle,
+    stream: &CudaStream,
+) {
+    if let Some(ref mut fp8) = *fp8_opt {
+        fp8_quant_2d(
+            dy_bf16,
+            fp8.b_fp8.as_mut_ptr(),
+            fp8.b_t_fp8.as_mut_ptr(),
+            fp8.amax_tmp.as_mut_ptr(),
+            fp8.scale_b.as_mut_ptr(),
+            m_bt,
+            n_out,
+            true,
+            stream,
+        );
+        let dx_dst = if accum_dx { dx_scratch_bf16 } else { dx_out_bf16 };
+        {
+            let fw = fw_fn(&fp8.layers[layer_idx]);
+            cublas_lt.gemm_row_fp8_tn(
+                m_bt,
+                k_in,
+                n_out,
+                1.0,
+                fp8.b_fp8.as_ptr(),
+                CUDA_R_8F_E5M2,
+                fp8.scale_b.as_ptr(),
+                fw.wt.as_ptr(),
+                CUDA_R_8F_E4M3,
+                fw.scale.as_ptr(),
+                0.0,
+                dx_dst as *mut c_void,
+                false,
+                rt.fp8_fast_accum,
+                stream,
+            );
+        }
+        if accum_dx {
+            unsafe {
+                launch_add_bf16(dx_out_bf16, dx_scratch_bf16, dx_out_bf16, m_bt * k_in, stream.raw);
+            }
+        }
+        if !use_cached_xt {
+            fp8_quant_2d(
+                x_bf16,
+                std::ptr::null_mut(),
+                fp8.a_t_fp8.as_mut_ptr(),
+                fp8.amax_tmp.as_mut_ptr(),
+                fp8.scale_a.as_mut_ptr(),
+                m_bt,
+                k_in,
+                false,
+                stream,
+            );
+        }
+        let dw = muon_dw_ptr(opt, m_ref);
+        cublas_lt.gemm_row_fp8_tn(
+            n_out,
+            k_in,
+            m_bt,
+            1.0,
+            fp8.b_t_fp8.as_ptr(),
+            CUDA_R_8F_E5M2,
+            fp8.scale_b.as_ptr(),
+            fp8.a_t_fp8.as_ptr(),
+            CUDA_R_8F_E4M3,
+            fp8.scale_a.as_ptr(),
+            1.0,
+            dw as *mut c_void,
+            true,
+            rt.fp8_fast_accum,
+            stream,
+        );
+    } else {
+        let w = muon_w_ptr(opt, m_ref);
+        cublas.gemm_row_bf16(
+            false,
+            false,
+            m_bt,
+            k_in,
+            n_out,
+            1.0,
+            dy_bf16,
+            n_out,
+            w,
+            k_in,
+            if accum_dx { 1.0 } else { 0.0 },
+            dx_out_bf16 as *mut c_void,
+            false,
+            k_in,
+        );
+        let dw = muon_dw_ptr(opt, m_ref);
+        cublas.gemm_row_bf16(
+            true,
+            false,
+            n_out,
+            k_in,
+            m_bt,
+            1.0,
+            dy_bf16,
+            n_out,
+            x_bf16,
+            k_in,
+            1.0,
+            dw as *mut c_void,
+            true,
+            k_in,
+        );
+    }
 }

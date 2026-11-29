@@ -49,5 +49,6 @@ fn main() {
     println!("cargo:rustc-link-search=native={cuda_home}/lib64");
     println!("cargo:rustc-link-lib=cudart");
     println!("cargo:rustc-link-lib=cublas");
+    println!("cargo:rustc-link-lib=cublasLt");
     println!("cargo:rustc-link-lib=stdc++");
 }

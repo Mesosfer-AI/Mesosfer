@@ -21,10 +21,29 @@ pub const CUDA_STREAM_NON_BLOCKING: u32 = 0x01;
 
 pub const CUDA_R_32F: c_int = 0;
 pub const CUDA_R_16BF: c_int = 14;
+pub const CUDA_R_8F_E4M3: c_int = 28;
+pub const CUDA_R_8F_E5M2: c_int = 29;
 pub const CUBLAS_OP_N: c_int = 0;
 pub const CUBLAS_OP_T: c_int = 1;
 pub const CUBLAS_GEMM_DEFAULT: c_int = -1;
 pub const CUBLAS_COMPUTE_32F: c_int = 68;
+pub const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
+pub const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
+pub const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
+pub const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
+pub const CUBLASLT_MATMUL_DESC_FAST_ACCUM: c_int = 25;
+pub const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: c_int = 1;
+
+pub type cublasLtHandle_t = *mut c_void;
+pub type cublasLtMatmulDesc_t = *mut c_void;
+pub type cublasLtMatrixLayout_t = *mut c_void;
+pub type cublasLtMatmulPreference_t = *mut c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CublasLtMatmulHeuristicResult {
+    pub data: [u64; 12],
+}
 
 extern "C" {
     fn cudaMalloc(dev_ptr: *mut *mut c_void, size: usize) -> c_int;
@@ -499,6 +518,155 @@ extern "C" {
         wd: f32,
         s: cudaStream_t,
     );
+    pub fn launch_flash_attn_fwd_fa25(
+        q_bhtd: *const u16,
+        k_bhtd: *const u16,
+        v_bthd: *const u16,
+        doc_ids: *const u16,
+        o_bthd: *mut u16,
+        lse_bth: *mut f32,
+        B: c_int,
+        Hq: c_int,
+        Hkv: c_int,
+        T: c_int,
+        D: c_int,
+        window: c_int,
+        scale: f32,
+        s: cudaStream_t,
+    );
+    pub fn launch_flash_attn_bwd_fa25(
+        q_bhtd: *const u16,
+        k_bhtd: *const u16,
+        v_bthd: *const u16,
+        do_bthd: *const u16,
+        lse_bth: *const f32,
+        delta_bth: *const f32,
+        doc_ids: *const u16,
+        dq_f32: *mut f32,
+        dk_kv_f32: *mut f32,
+        dv_kv_f32: *mut f32,
+        B: c_int,
+        Hq: c_int,
+        Hkv: c_int,
+        T: c_int,
+        D: c_int,
+        window: c_int,
+        scale: f32,
+        s: cudaStream_t,
+    );
+    pub fn launch_softcap_ce_chunk_bf16(
+        logits_bf: *const u16,
+        targets: *const i32,
+        dlogits_bf: *mut u16,
+        dlogits_e5m2: *mut u8,
+        dlogits_scale_out: *mut f32,
+        loss_sum_out: *mut f32,
+        M_c: c_int,
+        V_real: c_int,
+        V_pad: c_int,
+        grad_scale: f32,
+        s: cudaStream_t,
+    );
+    pub fn launch_softcap_ce_eval_chunk_bf16(
+        logits_bf: *const u16,
+        targets: *const i32,
+        tok_bytes: *const i32,
+        nats_sum_out: *mut f32,
+        bytes_sum_out: *mut i64,
+        M_c: c_int,
+        V_real: c_int,
+        V_pad: c_int,
+        s: cudaStream_t,
+    );
+    pub fn launch_absmax_bf16(x: *const u16, out_amax: *mut f32, n: usize, s: cudaStream_t);
+    pub fn launch_quant_fp8_row(
+        src: *const u16,
+        dst: *mut u8,
+        amax_ptr: *const f32,
+        scale_out: *mut f32,
+        n: usize,
+        is_e5m2: c_int,
+        s: cudaStream_t,
+    );
+    pub fn launch_quant_fp8_2d_t(
+        src: *const u16,
+        dst_row: *mut u8,
+        dst_t: *mut u8,
+        amax_ptr: *const f32,
+        scale_out: *mut f32,
+        R: c_int,
+        C: c_int,
+        is_e5m2: c_int,
+        s: cudaStream_t,
+    );
+    pub fn launch_transpose_u8_2d(
+        src: *const u8,
+        dst_t: *mut u8,
+        R: c_int,
+        C: c_int,
+        s: cudaStream_t,
+    );
+
+    pub fn cublasLtCreate(lightHandle: *mut cublasLtHandle_t) -> c_int;
+    pub fn cublasLtDestroy(lightHandle: cublasLtHandle_t) -> c_int;
+    pub fn cublasLtMatmulDescCreate(
+        matmulDesc: *mut cublasLtMatmulDesc_t,
+        computeType: c_int,
+        scaleType: c_int,
+    ) -> c_int;
+    pub fn cublasLtMatmulDescDestroy(matmulDesc: cublasLtMatmulDesc_t) -> c_int;
+    pub fn cublasLtMatmulDescSetAttribute(
+        matmulDesc: cublasLtMatmulDesc_t,
+        attr: c_int,
+        buf: *const c_void,
+        sizeInBytes: usize,
+    ) -> c_int;
+    pub fn cublasLtMatrixLayoutCreate(
+        matLayout: *mut cublasLtMatrixLayout_t,
+        r#type: c_int,
+        rows: u64,
+        cols: u64,
+        ld: i64,
+    ) -> c_int;
+    pub fn cublasLtMatrixLayoutDestroy(matLayout: cublasLtMatrixLayout_t) -> c_int;
+    pub fn cublasLtMatmulPreferenceCreate(pref: *mut cublasLtMatmulPreference_t) -> c_int;
+    pub fn cublasLtMatmulPreferenceDestroy(pref: cublasLtMatmulPreference_t) -> c_int;
+    pub fn cublasLtMatmulPreferenceSetAttribute(
+        pref: cublasLtMatmulPreference_t,
+        attr: c_int,
+        buf: *const c_void,
+        sizeInBytes: usize,
+    ) -> c_int;
+    pub fn cublasLtMatmulAlgoGetHeuristic(
+        lightHandle: cublasLtHandle_t,
+        operationDesc: cublasLtMatmulDesc_t,
+        Adesc: cublasLtMatrixLayout_t,
+        Bdesc: cublasLtMatrixLayout_t,
+        Cdesc: cublasLtMatrixLayout_t,
+        Ddesc: cublasLtMatrixLayout_t,
+        preference: cublasLtMatmulPreference_t,
+        requestedAlgoCount: c_int,
+        heuristicResultsArray: *mut CublasLtMatmulHeuristicResult,
+        returnAlgoCount: *mut c_int,
+    ) -> c_int;
+    pub fn cublasLtMatmul(
+        lightHandle: cublasLtHandle_t,
+        computeDesc: cublasLtMatmulDesc_t,
+        alpha: *const c_void,
+        A: *const c_void,
+        Adesc: cublasLtMatrixLayout_t,
+        B: *const c_void,
+        Bdesc: cublasLtMatrixLayout_t,
+        beta: *const c_void,
+        C: *const c_void,
+        Cdesc: cublasLtMatrixLayout_t,
+        D: *mut c_void,
+        Ddesc: cublasLtMatrixLayout_t,
+        algo: *const c_void,
+        workspace: *mut c_void,
+        workspaceSizeInBytes: usize,
+        stream: cudaStream_t,
+    ) -> c_int;
 }
 
 #[inline]
@@ -934,6 +1102,224 @@ impl Drop for CublasHandle {
         if !self.raw.is_null() {
             unsafe {
                 let _ = cublasDestroy_v2(self.raw);
+            }
+        }
+    }
+}
+
+struct CachedLtPlan {
+    desc: cublasLtMatmulDesc_t,
+    lay_a: cublasLtMatrixLayout_t,
+    lay_b: cublasLtMatrixLayout_t,
+    lay_c: cublasLtMatrixLayout_t,
+    heur: CublasLtMatmulHeuristicResult,
+}
+
+pub struct CublasLtHandle {
+    pub raw: cublasLtHandle_t,
+    workspace: DeviceBuf<u8>,
+    ws_bytes: usize,
+    plans: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, c_int, c_int, bool, bool), CachedLtPlan>>,
+}
+
+impl CublasLtHandle {
+    pub fn new(alloc_workspace: bool) -> Self {
+        let mut raw = ptr::null_mut();
+        let ws_bytes = if alloc_workspace { 32 * 1024 * 1024 } else { 0 };
+        if alloc_workspace {
+            check_cublas(unsafe { cublasLtCreate(&mut raw) }, "cublasLtCreate");
+        }
+        Self {
+            raw,
+            workspace: DeviceBuf::alloc(ws_bytes),
+            ws_bytes,
+            plans: std::cell::RefCell::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Computes row-major C(m, n) = alpha * A(m, k) @ B(n, k)^T + beta * C(m, n)
+    /// using sm_89 Ada FP8 Tensor Cores (canonical TN col-major layout).
+    pub fn gemm_row_fp8_tn(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: *const u8,
+        a_type: c_int,
+        a_scale: *const f32,
+        b: *const u8,
+        b_type: c_int,
+        b_scale: *const f32,
+        beta: f32,
+        c: *mut c_void,
+        c_is_f32: bool,
+        fast_accum: bool,
+        stream: &CudaStream,
+    ) {
+        if m == 0 || n == 0 || k == 0 {
+            return;
+        }
+        assert!(!self.raw.is_null(), "CublasLtHandle was initialized without FP8 support");
+        let key = (m, n, k, a_type, b_type, c_is_f32, fast_accum);
+        let mut cache = self.plans.borrow_mut();
+        let plan = cache.entry(key).or_insert_with(|| {
+            let mut desc = ptr::null_mut();
+            check_cublas(
+                unsafe { cublasLtMatmulDescCreate(&mut desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) },
+                "cublasLtMatmulDescCreate",
+            );
+            let op_a = CUBLAS_OP_T;
+            let op_b = CUBLAS_OP_N;
+            let fa: i8 = if fast_accum { 1 } else { 0 };
+            unsafe {
+                check_cublas(
+                    cublasLtMatmulDescSetAttribute(
+                        desc,
+                        CUBLASLT_MATMUL_DESC_TRANSA,
+                        &op_a as *const c_int as *const c_void,
+                        std::mem::size_of::<c_int>(),
+                    ),
+                    "lt TRANSA",
+                );
+                check_cublas(
+                    cublasLtMatmulDescSetAttribute(
+                        desc,
+                        CUBLASLT_MATMUL_DESC_TRANSB,
+                        &op_b as *const c_int as *const c_void,
+                        std::mem::size_of::<c_int>(),
+                    ),
+                    "lt TRANSB",
+                );
+                check_cublas(
+                    cublasLtMatmulDescSetAttribute(
+                        desc,
+                        CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                        &fa as *const i8 as *const c_void,
+                        std::mem::size_of::<i8>(),
+                    ),
+                    "lt FAST_ACCUM",
+                );
+                check_cublas(
+                    cublasLtMatmulDescSetAttribute(
+                        desc,
+                        CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                        &b_scale as *const *const f32 as *const c_void,
+                        std::mem::size_of::<*const f32>(),
+                    ),
+                    "lt init A_SCALE_PTR",
+                );
+                check_cublas(
+                    cublasLtMatmulDescSetAttribute(
+                        desc,
+                        CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                        &a_scale as *const *const f32 as *const c_void,
+                        std::mem::size_of::<*const f32>(),
+                    ),
+                    "lt init B_SCALE_PTR",
+                );
+            }
+            let c_type = if c_is_f32 { CUDA_R_32F } else { CUDA_R_16BF };
+            let mut lay_a = ptr::null_mut();
+            let mut lay_b = ptr::null_mut();
+            let mut lay_c = ptr::null_mut();
+            // cu_A = B_row(n, k) col-major (k, n) with OP_T -> rows=k, cols=n, ld=k
+            // cu_B = A_row(m, k) col-major (k, m) with OP_N -> rows=k, cols=m, ld=k
+            // cu_C = C_row(m, n) col-major (n, m) -> rows=n, cols=m, ld=n
+            unsafe {
+                check_cublas(cublasLtMatrixLayoutCreate(&mut lay_a, b_type, k as u64, n as u64, k as i64), "lt lay_a");
+                check_cublas(cublasLtMatrixLayoutCreate(&mut lay_b, a_type, k as u64, m as u64, k as i64), "lt lay_b");
+                check_cublas(cublasLtMatrixLayoutCreate(&mut lay_c, c_type, n as u64, m as u64, n as i64), "lt lay_c");
+            }
+            let mut pref = ptr::null_mut();
+            let mut heur = CublasLtMatmulHeuristicResult { data: [0u64; 12] };
+            let mut ret = 0;
+            unsafe {
+                check_cublas(cublasLtMatmulPreferenceCreate(&mut pref), "lt prefCreate");
+                check_cublas(
+                    cublasLtMatmulPreferenceSetAttribute(
+                        pref,
+                        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                        &self.ws_bytes as *const usize as *const c_void,
+                        std::mem::size_of::<usize>(),
+                    ),
+                    "lt prefWS",
+                );
+                check_cublas(
+                    cublasLtMatmulAlgoGetHeuristic(
+                        self.raw, desc, lay_a, lay_b, lay_c, lay_c, pref, 1, &mut heur, &mut ret,
+                    ),
+                    "cublasLtMatmulAlgoGetHeuristic",
+                );
+                let _ = cublasLtMatmulPreferenceDestroy(pref);
+            }
+            assert!(ret > 0, "No cublasLt FP8 heuristic for m={} n={} k={}", m, n, k);
+            CachedLtPlan {
+                desc,
+                lay_a,
+                lay_b,
+                lay_c,
+                heur,
+            }
+        });
+        unsafe {
+            check_cublas(
+                cublasLtMatmulDescSetAttribute(
+                    plan.desc,
+                    CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                    &b_scale as *const *const f32 as *const c_void,
+                    std::mem::size_of::<*const f32>(),
+                ),
+                "lt A_SCALE_PTR",
+            );
+            check_cublas(
+                cublasLtMatmulDescSetAttribute(
+                    plan.desc,
+                    CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                    &a_scale as *const *const f32 as *const c_void,
+                    std::mem::size_of::<*const f32>(),
+                ),
+                "lt B_SCALE_PTR",
+            );
+            check_cublas(
+                cublasLtMatmul(
+                    self.raw,
+                    plan.desc,
+                    &alpha as *const f32 as *const c_void,
+                    b as *const c_void,
+                    plan.lay_a,
+                    a as *const c_void,
+                    plan.lay_b,
+                    &beta as *const f32 as *const c_void,
+                    c as *const c_void,
+                    plan.lay_c,
+                    c,
+                    plan.lay_c,
+                    &plan.heur.data[0] as *const u64 as *const c_void,
+                    self.workspace.ptr as *mut c_void,
+                    self.ws_bytes,
+                    stream.raw,
+                ),
+                "cublasLtMatmul FP8",
+            );
+        }
+    }
+}
+
+impl Drop for CublasLtHandle {
+    fn drop(&mut self) {
+        let mut cache = self.plans.borrow_mut();
+        for (_, plan) in cache.drain() {
+            unsafe {
+                let _ = cublasLtMatrixLayoutDestroy(plan.lay_a);
+                let _ = cublasLtMatrixLayoutDestroy(plan.lay_b);
+                let _ = cublasLtMatrixLayoutDestroy(plan.lay_c);
+                let _ = cublasLtMatmulDescDestroy(plan.desc);
+            }
+        }
+        if !self.raw.is_null() {
+            unsafe {
+                let _ = cublasLtDestroy(self.raw);
             }
         }
     }
