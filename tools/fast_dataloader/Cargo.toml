@@ -1,0 +1,19 @@
+[package]
+name = "mesosfer_fastdata"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+arrow-array = "60"
+memmap2 = "0.9"
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd", "flate2-rust_backend", "lz4", "simdutf8"] }
+rayon = "1.12"
+regex = "1"
+rustc-hash = "2.1"
+tiktoken-rs = "0.12"
+
+[profile.release]
+opt-level = 3

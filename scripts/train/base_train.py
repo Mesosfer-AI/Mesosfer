@@ -14,6 +14,7 @@ python -m scripts.train.base_train --depth=4 --max-seq-len=512 --device-batch-si
 import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import gc
+import base64
 import sys
 import json
 import time
@@ -22,7 +23,6 @@ import argparse
 from dataclasses import asdict
 from contextlib import contextmanager
 
-import wandb
 import torch
 import torch.distributed as dist
 from tqdm import tqdm
@@ -87,6 +87,9 @@ parser.add_argument("--save-every", type=int, default=1000, help="save checkpoin
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 parser.add_argument("--tokenizer-dir", type=str, default=None, help="load tokenizer + token_bytes from this dir instead of <base_dir>/tokenizer (used by tokenizer BPB sweeps)")
 parser.add_argument("--data-dir", type=str, default="", help="train/val only from this single parquet directory, no auxiliary merge (e.g. for CPT on a dedicated corpus). Empty (default) = today's merge-everything behavior.")
+parser.add_argument("--pretok-dir", type=str, default=None, help="directory of Pattern C pre-tokenized .tok.bin/.tok.idx shards (enables Rust PretokDataLoader)")
+parser.add_argument("--pretok-shuffle-seed", type=int, default=42, help="deterministic Feistel shuffle seed for PretokDataLoader (-1 = sequential)")
+parser.add_argument("--buffer-size", type=int, default=5000, help="best-fit document packing buffer size")
 args = parser.parse_args()
 if args.init_from and args.resume_from_step != -1:
     raise ValueError("--init-from and --resume-from-step are mutually exclusive: --init-from starts a NEW run from a checkpoint's weights, --resume-from-step continues an existing run.")
@@ -109,7 +112,11 @@ print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
 
 # wandb logging init
 use_dummy_wandb = args.run == "dummy" or not master_process
-wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="mesosfer", name=args.run, config=user_config)
+if use_dummy_wandb:
+    wandb_run = DummyWandb()
+else:
+    import wandb
+    wandb_run = wandb.init(project="mesosfer", name=args.run, config=user_config)
 
 # Flash Attention status
 if ATTENTION_BACKEND == "fa3":
@@ -209,6 +216,9 @@ if args.init_from:
             model.rotary_seq_len = args.max_seq_len * 10
             head_dim = model_config.n_embd // model_config.n_head
             model.cos, model.sin = model._precompute_rotary_embeddings(model.rotary_seq_len, head_dim, device=device)
+    if passed("--grad-checkpoint") and args.grad_checkpoint and not model_config.grad_checkpoint:
+        model_config.grad_checkpoint = True
+        print0("--init-from: enabled gradient checkpointing (--grad-checkpoint)")
     if depth_explicit and args.depth != model_config.n_layer:
         raise ValueError(f"--depth={args.depth} disagrees with checkpoint '{init_from_tag}' (n_layer={model_config.n_layer}). Omit --depth to use the checkpoint's own config.")
     if aspect_explicit:
@@ -326,7 +336,10 @@ def disable_fp8(model):
 # Compile the model
 
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
-model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
+if device_type == "cuda":
+    model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
+else:
+    print0("Note: Skipping torch.compile on CPU/MPS for maximum platform compatibility.")
 
 # -----------------------------------------------------------------------------
 # Scaling laws and muP extrapolations to determine the optimal training horizon, batch size, learning rates, weight decay.
@@ -412,9 +425,49 @@ if scaler is not None:
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
 dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
-data_dir = args.data_dir or None # empty string = today's merge-everything behavior
-train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, buffer_size=5000, data_dir=data_dir)
-build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device, buffer_size=5000, data_dir=data_dir)
+if args.pretok_dir:
+    from mesosfer.data.fast_dataloader import PretokDataLoader
+    print0(f"Using Pattern C Rust PretokDataLoader from {args.pretok_dir} (shuffle_seed={args.pretok_shuffle_seed}, buffer_size={args.buffer_size})")
+    resume_doc_cursor = dataloader_resume_state_dict.get("doc_cursor", 0) if dataloader_resume_state_dict else 0
+    resume_epoch = dataloader_resume_state_dict.get("epoch", 1) if dataloader_resume_state_dict else 1
+    train_loader = PretokDataLoader(
+        pretok_dir=args.pretok_dir,
+        B=args.device_batch_size,
+        T=args.max_seq_len,
+        split="train",
+        device=device,
+        ddp_rank=ddp_rank,
+        ddp_world_size=ddp_world_size,
+        resume_doc_cursor=resume_doc_cursor,
+        resume_epoch=resume_epoch,
+        buffer_size=args.buffer_size,
+        shuffle_seed=args.pretok_shuffle_seed,
+    )
+    if resuming and dataloader_resume_state_dict and "pretok_snapshot_b64" in dataloader_resume_state_dict:
+        train_loader.load_state(base64.b64decode(dataloader_resume_state_dict["pretok_snapshot_b64"]))
+        print0("Restored exact PretokDataLoader binary snapshot from checkpoint")
+
+    def build_val_loader():
+        val_pretok = PretokDataLoader(
+            pretok_dir=args.pretok_dir,
+            B=args.device_batch_size,
+            T=args.max_seq_len,
+            split="val",
+            device=device,
+            ddp_rank=ddp_rank,
+            ddp_world_size=ddp_world_size,
+            buffer_size=args.buffer_size,
+            shuffle_seed=-1,
+        )
+        try:
+            for vx, vy, _ in val_pretok:
+                yield vx, vy
+        finally:
+            val_pretok.close()
+else:
+    data_dir = args.data_dir or None # empty string = today's merge-everything behavior
+    train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, buffer_size=args.buffer_size, data_dir=data_dir)
+    build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device, buffer_size=args.buffer_size, data_dir=data_dir)
 x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
 
 # -----------------------------------------------------------------------------
@@ -517,8 +570,12 @@ while True:
         model.eval()
         val_loader = build_val_loader()
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
-        with disable_fp8(orig_model):
-            val_bpb, val_loss = evaluate_bpb(orig_model, val_loader, eval_steps, token_bytes)
+        try:
+            with disable_fp8(orig_model):
+                val_bpb, val_loss = evaluate_bpb(orig_model, val_loader, eval_steps, token_bytes)
+        finally:
+            if hasattr(val_loader, "close"):
+                val_loader.close()
         if master_process:
             tqdm.write(f"Step {step:05d} | Validation bpb: {val_bpb:.6f} | Val loss: {val_loss:.4f}")
         if val_bpb < min_val_bpb:
@@ -573,6 +630,9 @@ while True:
 
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
     if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
+        saved_dataloader_state = dict(dataloader_state_dict)
+        if hasattr(train_loader, "save_state"):
+            saved_dataloader_state["pretok_snapshot_b64"] = base64.b64encode(train_loader.save_state()).decode("ascii")
         save_checkpoint(
             checkpoint_dir,
             step,
@@ -586,7 +646,7 @@ while True:
                 "device_batch_size": args.device_batch_size,
                 "max_seq_len": args.max_seq_len,
                 "total_batch_size": total_batch_size,
-                "dataloader_state_dict": dataloader_state_dict,
+                "dataloader_state_dict": saved_dataloader_state,
                 "loop_state": { # all loop state (other than step) so that we can resume training
                     "min_val_bpb": min_val_bpb,
                     "smooth_train_loss": smooth_train_loss,
@@ -715,7 +775,10 @@ while True:
         eta_str = f" | eta: {eta_seconds/60:.1f}m"
     else:
         eta_str = ""
-    epoch = f"{dataloader_state_dict['epoch']} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
+    if "doc_cursor" in dataloader_state_dict:
+        epoch = f"{dataloader_state_dict['epoch']} doc: {dataloader_state_dict['doc_cursor']}"
+    else:
+        epoch = f"{dataloader_state_dict['epoch']} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
 
     # Update tqdm progress bar with live training stats
     last_tok_per_sec = tok_per_sec
@@ -794,5 +857,7 @@ get_report().log(section="Base model training", data=[
 ])
 
 # cleanup
+if hasattr(train_loader, "close"):
+    train_loader.close()
 wandb_run.finish() # wandb run finish
 compute_cleanup()

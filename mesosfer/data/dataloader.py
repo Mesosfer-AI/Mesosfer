@@ -16,11 +16,50 @@ Fallback to the original if you have very limited data AND long documents:
 https://github.com/karpathy/mesosfer/blob/3c3a3d7/mesosfer/dataloader.py#L78-L117
 """
 
+import struct
 import torch
 import pyarrow.parquet as pq
 
 from mesosfer.utils.common import get_dist_info
 from mesosfer.data.dataset import list_parquet_files, split_parquet_paths, strip_notebook_blobs
+
+
+_TOKENIZER_BLOB_CACHE = {}
+
+
+def _serialize_tokenizer_for_rust(tokenizer) -> bytes:
+    """Serialize a RustBPETokenizer / tiktoken Encoding into the NCTK binary blob."""
+    enc = tokenizer.enc
+    cache_key = (id(enc), tokenizer.get_bos_token_id())
+    cached = _TOKENIZER_BLOB_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    pat_bytes = enc._pat_str.encode("utf-8")
+    ranks = enc._mergeable_ranks
+    special = enc._special_tokens
+
+    parts = [
+        b"NCTK",
+        struct.pack("<II", tokenizer.get_bos_token_id(), len(pat_bytes)),
+        pat_bytes,
+        struct.pack("<I", len(ranks)),
+    ]
+    for token_bytes, rank in ranks.items():
+        parts.append(struct.pack("<I", len(token_bytes)))
+        parts.append(token_bytes)
+        parts.append(struct.pack("<I", rank))
+
+    parts.append(struct.pack("<I", len(special)))
+    for name, rank in special.items():
+        name_bytes = name.encode("utf-8")
+        parts.append(struct.pack("<I", len(name_bytes)))
+        parts.append(name_bytes)
+        parts.append(struct.pack("<I", rank))
+
+    blob = b"".join(parts)
+    _TOKENIZER_BLOB_CACHE[cache_key] = blob
+    return blob
 
 def _document_batches(split, resume_state_dict, tokenizer_batch_size, data_dir=None):
     """
@@ -121,18 +160,23 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             if added > 0:
                 break
 
-    # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
-    # This gives us contiguous views and a single HtoD transfer
-    use_cuda = device == "cuda"
-    row_buffer = torch.empty((B, row_capacity), dtype=torch.long) # for building rows without creating Python lists
-    cpu_buffer = torch.empty(2 * B * T, dtype=torch.long, pin_memory=use_cuda) # staging area (CPU)
-    gpu_buffer = torch.empty(2 * B * T, dtype=torch.long, device=device) # on-device buffer
-    cpu_inputs = cpu_buffer[:B * T].view(B, T) # a few views into these buffers just for convenience
-    cpu_targets = cpu_buffer[B * T:].view(B, T)
-    inputs = gpu_buffer[:B * T].view(B, T)
-    targets = gpu_buffer[B * T:].view(B, T)
+    # Pre-allocate double-buffered pinned int32 [B, T+1] staging slots + per-slot CUDA events.
+    # Fixes device == "cuda" bug when device is a torch.device object and cuts HtoD traffic ~4x.
+    use_cuda = torch.device(device).type == "cuda"
+    cpu_slots = [torch.empty((B, row_capacity), dtype=torch.int32, pin_memory=use_cuda) for _ in range(2)]
+    slot_events = [torch.cuda.Event() if use_cuda else None for _ in range(2)]
+    slot_idx = 0
+    gpu_row = torch.empty((B, row_capacity), dtype=torch.int32, device=device)
+    inputs = torch.empty((B, T), dtype=torch.int32, device=device)
+    targets = torch.empty((B, T), dtype=torch.int64, device=device)
 
     while True:
+        s = slot_idx
+        slot_idx ^= 1
+        if slot_events[s] is not None:
+            slot_events[s].synchronize()
+        row_buffer = cpu_slots[s]
+
         for row_idx in range(B):
             pos = 0
             while pos < row_capacity:
@@ -154,23 +198,23 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 if best_idx >= 0:
                     doc = doc_buffer.pop(best_idx)
                     doc_len = len(doc)
-                    row_buffer[row_idx, pos:pos + doc_len] = torch.tensor(doc, dtype=torch.long)
+                    row_buffer[row_idx, pos:pos + doc_len] = torch.tensor(doc, dtype=torch.int32)
                     pos += doc_len
                 else:
                     # No doc fits - crop shortest in buffer to fill remaining and minimize waste
                     shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
                     doc = doc_buffer.pop(shortest_idx)
-                    row_buffer[row_idx, pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.long)
+                    row_buffer[row_idx, pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.int32)
                     pos += remaining
-
-        # Copy to pinned CPU buffer, then single HtoD transfer
-        cpu_inputs.copy_(row_buffer[:, :-1])
-        cpu_targets.copy_(row_buffer[:, 1:])
 
         state_dict = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
 
-        # Single HtoD copy into persistent GPU buffer and yield
-        gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
+        # Single int32 HtoD transfer into persistent GPU buffer, then split on-device
+        gpu_row.copy_(row_buffer, non_blocking=use_cuda)
+        if slot_events[s] is not None:
+            slot_events[s].record()
+        inputs.copy_(gpu_row[:, :-1])
+        targets.copy_(gpu_row[:, 1:])
         yield inputs, targets, state_dict
 
 def tokenizing_distributed_data_loader_bos_bestfit(*args, **kwargs):

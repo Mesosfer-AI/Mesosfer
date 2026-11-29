@@ -65,3 +65,4 @@ benchmark_card.html
 
 # Rust build artifacts
 tools/fast_prepare/target/
+tools/fast_dataloader/target/

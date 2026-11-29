@@ -12,7 +12,7 @@ from filelock import FileLock
 
 # The dtype used for compute (matmuls, activations). Master weights stay fp32 for optimizer precision.
 # Linear layers cast their weights to this dtype in forward, replacing torch.amp.autocast.
-# Override with mesosfer_DTYPE env var: "bfloat16", "float16", "float32"
+# Override with MESOSFER_DTYPE (or legacy mesosfer_DTYPE) env var: "bfloat16", "float16", "float32"
 _DTYPE_MAP = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
 
 
@@ -29,9 +29,9 @@ def get_torch_accelerator_backend() -> str:
 
 
 def _detect_compute_dtype():
-    env = os.environ.get("mesosfer_DTYPE")
+    env = os.environ.get("MESOSFER_DTYPE") or os.environ.get("mesosfer_DTYPE")
     if env is not None:
-        return _DTYPE_MAP[env], f"set via mesosfer_DTYPE={env}"
+        return _DTYPE_MAP[env], f"set via MESOSFER_DTYPE={env}"
     if torch.cuda.is_available():
         if is_rocm_torch():
             # ROCm exposes AMD GPUs through PyTorch's cuda API. CDNA GPUs such as
@@ -87,8 +87,9 @@ logger = logging.getLogger(__name__)
 
 def get_base_dir():
     # co-locate mesosfer intermediates with other cached data in ~/.cache (by default)
-    if os.environ.get("mesosfer_BASE_DIR"):
-        mesosfer_dir = os.environ.get("mesosfer_BASE_DIR")
+    env_dir = os.environ.get("MESOSFER_BASE_DIR") or os.environ.get("mesosfer_BASE_DIR")
+    if env_dir:
+        mesosfer_dir = env_dir
     else:
         home_dir = os.path.expanduser("~")
         cache_dir = os.path.join(home_dir, ".cache")
