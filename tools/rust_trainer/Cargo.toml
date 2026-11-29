@@ -1,0 +1,9 @@
+[package]
+name = "mesosfer_train"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone pure-Rust and custom CUDA GPU trainer for Mesosfer"
+
+[dependencies]
+libc = "0.2"
+mesosfer_fastdata = { path = "../fast_dataloader" }

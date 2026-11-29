@@ -561,6 +561,7 @@ pub struct PretokDataLoader {
     perm: Option<FeistelPerm>,
     doc_buffer: BTreeMap<(usize, u64), DocRef>,
     next_seq_id: u64,
+    pending_tail: Option<DocRef>,
 }
 
 impl PretokDataLoader {
@@ -642,6 +643,7 @@ impl PretokDataLoader {
             perm,
             doc_buffer: BTreeMap::new(),
             next_seq_id: 0,
+            pending_tail: None,
         })
     }
 
@@ -693,7 +695,22 @@ impl PretokDataLoader {
         }
     }
 
-    fn fill_batch_generic<S: TokenSink + ?Sized>(&mut self, out_buf: &mut S, buf_len: usize) -> Result<(u64, u64), String>
+    /// Returns the BOS token ID stored in the first `.tok.bin` header.
+    pub fn bos_token_id(&self) -> u32 {
+        read_u32_le(&self.shards[0].bin_mmap, 16)
+    }
+
+    /// Returns the vocabulary size stored in the first `.tok.bin` header.
+    pub fn vocab_size(&self) -> u32 {
+        read_u32_le(&self.shards[0].bin_mmap, 20)
+    }
+
+    fn fill_batch_generic<S: TokenSink + ?Sized>(
+        &mut self,
+        out_buf: &mut S,
+        buf_len: usize,
+        zero_drop: bool,
+    ) -> Result<(u64, u64), String>
     where
         S: std::ops::IndexMut<std::ops::Range<usize>, Output = S>,
     {
@@ -706,6 +723,24 @@ impl PretokDataLoader {
         for row_idx in 0..self.b {
             let row_offset = row_idx * row_capacity;
             let mut pos = 0usize;
+            if zero_drop {
+                if let Some(tail) = self.pending_tail.take() {
+                    let take = (tail.len as usize).min(row_capacity);
+                    out_buf[row_offset..row_offset + take].write_from_shard(
+                        &self.shards[tail.shard_idx as usize],
+                        tail.tok_offset,
+                        take,
+                    );
+                    if tail.len as usize > take {
+                        self.pending_tail = Some(DocRef {
+                            shard_idx: tail.shard_idx,
+                            len: tail.len - (take as u32),
+                            tok_offset: tail.tok_offset + (take as u64),
+                        });
+                    }
+                    pos += take;
+                }
+            }
             while pos < row_capacity {
                 while self.doc_buffer.len() < self.buffer_size {
                     self.refill_one_chunk();
@@ -741,6 +776,13 @@ impl PretokDataLoader {
                         doc_ref.tok_offset,
                         remaining,
                     );
+                    if zero_drop && (doc_ref.len as usize) > remaining {
+                        self.pending_tail = Some(DocRef {
+                            shard_idx: doc_ref.shard_idx,
+                            len: doc_ref.len - (remaining as u32),
+                            tok_offset: doc_ref.tok_offset + (remaining as u64),
+                        });
+                    }
                     pos += remaining;
                 }
             }
@@ -751,12 +793,18 @@ impl PretokDataLoader {
 
     pub fn fill_next_batch_i32(&mut self, out_buf: &mut [i32]) -> Result<(u64, u64), String> {
         let len = out_buf.len();
-        self.fill_batch_generic(out_buf, len)
+        self.fill_batch_generic(out_buf, len, false)
+    }
+
+    /// Fills the next batch without discarding overflow document tails (carried to next row).
+    pub fn fill_next_batch_zero_drop_i32(&mut self, out_buf: &mut [i32]) -> Result<(u64, u64), String> {
+        let len = out_buf.len();
+        self.fill_batch_generic(out_buf, len, true)
     }
 
     pub fn fill_next_batch_i64(&mut self, out_buf: &mut [i64]) -> Result<(u64, u64), String> {
         let len = out_buf.len();
-        self.fill_batch_generic(out_buf, len)
+        self.fill_batch_generic(out_buf, len, false)
     }
 
     /// Exports an exact binary snapshot of `(doc_cursor, epoch, next_seq_id, doc_buffer)` for bit-identical mid-epoch resume.
@@ -800,6 +848,7 @@ impl PretokDataLoader {
         }
 
         self.doc_buffer.clear();
+        self.pending_tail = None;
         let mut pos = 44usize;
         for _ in 0..count {
             let len = read_u32_le(bytes, pos);
