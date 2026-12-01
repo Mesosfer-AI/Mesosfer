@@ -682,6 +682,17 @@ impl MuonAdamW {
     }
 
     pub fn load_optim(&mut self, path: &std::path::Path, stream: &CudaStream) {
+        self.load_optim_impl(path, false, stream);
+    }
+
+    /// Warm-start load of optimizer momentum buffers (`MSFO0001`): synchronizes sparse embedding
+    /// `last_step` to `step_count` (decaying stale sparse moments) so unseen SFT special tokens
+    /// never suffer retroactive `step_count`-step weight decay on step 1.
+    pub fn load_optim_warmstart(&mut self, path: &std::path::Path, stream: &CudaStream) {
+        self.load_optim_impl(path, true, stream);
+    }
+
+    fn load_optim_impl(&mut self, path: &std::path::Path, warmstart_sync_sparse: bool, stream: &CudaStream) {
         use std::io::{BufReader, Read};
         let mut r = BufReader::new(std::fs::File::open(path).expect("open optim.bin"));
         let mut magic = [0u8; 8];
@@ -703,14 +714,33 @@ impl MuonAdamW {
             let mut v = vec![0.0f32; n];
             r.read_exact(unsafe { std::slice::from_raw_parts_mut(m.as_mut_ptr() as *mut u8, n * 4) }).unwrap();
             r.read_exact(unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) }).unwrap();
-            g.m_f32.copy_from_slice_sync(&m);
-            g.v_f32.copy_from_slice_sync(&v);
             r.read_exact(&mut lbuf).unwrap();
             let ls_len = u64::from_le_bytes(lbuf) as usize;
-            if ls_len > 0 {
-                let mut lv = vec![0i32; ls_len];
-                r.read_exact(unsafe { std::slice::from_raw_parts_mut(lv.as_mut_ptr() as *mut u8, ls_len * 4) }).unwrap();
-                g.last_step.as_mut().expect("last_step missing").copy_from_slice_sync(&lv);
+            let mut lv = if ls_len > 0 {
+                let mut v_ls = vec![0i32; ls_len];
+                r.read_exact(unsafe { std::slice::from_raw_parts_mut(v_ls.as_mut_ptr() as *mut u8, ls_len * 4) }).unwrap();
+                Some(v_ls)
+            } else {
+                None
+            };
+            if warmstart_sync_sparse && g.is_embedding {
+                if let Some(ref mut v_ls) = lv {
+                    sync_sparse_emb_moments_for_warmstart(
+                        &mut m,
+                        &mut v,
+                        v_ls,
+                        g.step_count,
+                        g.rows,
+                        g.cols,
+                        g.beta1,
+                        g.beta2,
+                    );
+                }
+            }
+            g.m_f32.copy_from_slice_sync(&m);
+            g.v_f32.copy_from_slice_sync(&v);
+            if let Some(v_ls) = lv {
+                g.last_step.as_mut().expect("last_step missing").copy_from_slice_sync(&v_ls);
             }
             if let Some(ref mask) = g.active_mask {
                 mask.zero_async(stream);
@@ -731,5 +761,77 @@ impl MuonAdamW {
             g.sec_mom_f32.copy_from_slice_sync(&sm);
         }
         stream.sync();
+    }
+}
+
+pub fn sync_sparse_emb_moments_for_warmstart(
+    m: &mut [f32],
+    v: &mut [f32],
+    last_step: &mut [i32],
+    step_count: i32,
+    rows: usize,
+    cols: usize,
+    beta1: f32,
+    beta2: f32,
+) {
+    assert_eq!(last_step.len(), rows);
+    assert_eq!(m.len(), rows * cols);
+    assert_eq!(v.len(), rows * cols);
+    let was_sparse = last_step.iter().any(|&s| s > 0);
+    for r in 0..rows {
+        let prev = last_step[r];
+        if was_sparse {
+            let start = r * cols;
+            let end = start + cols;
+            if prev <= 0 {
+                // Unseen token (e.g., SFT special tokens): clean zero moments, no stale decay
+                m[start..end].fill(0.0);
+                v[start..end].fill(0.0);
+            } else if prev < step_count {
+                let dt = step_count - prev;
+                let b1 = beta1.powi(dt);
+                let b2 = beta2.powi(dt);
+                for x in &mut m[start..end] {
+                    *x *= b1;
+                }
+                for x in &mut v[start..end] {
+                    *x *= b2;
+                }
+            }
+        }
+        // Align every row to step_count so step 1 of SFT always has dt = 1 (zero retroactive WD!)
+        last_step[r] = step_count;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sync_sparse_emb_moments_for_warmstart() {
+        // 3 rows x 2 cols from a sparse pretrain checkpoint at step 46080:
+        // row 0: unseen SFT special token (last_step = 0)
+        // row 1: stale rare token (last_step = 46070, dt = 10)
+        // row 2: active token on last step (last_step = 46080, dt = 0)
+        let mut m = vec![1.0, 2.0, 4.0, 8.0, 3.0, 5.0];
+        let mut v = vec![1.0, 2.0, 4.0, 8.0, 3.0, 5.0];
+        let mut ls = vec![0, 46070, 46080];
+        sync_sparse_emb_moments_for_warmstart(&mut m, &mut v, &mut ls, 46080, 3, 2, 0.8, 0.995);
+        assert_eq!(ls, vec![46080, 46080, 46080]);
+        assert_eq!(&m[0..2], &[0.0, 0.0]);
+        assert_eq!(&v[0..2], &[0.0, 0.0]);
+        assert!((m[2] - 4.0 * 0.8f32.powi(10)).abs() < 1e-5);
+        assert!((v[2] - 4.0 * 0.995f32.powi(10)).abs() < 1e-5);
+        assert_eq!(&m[4..6], &[3.0, 5.0]);
+
+        // Dense pretrain checkpoint (all last_step == 0): keep m/v intact, set last_step = step_count
+        let mut md = vec![1.0, 2.0, 3.0, 4.0];
+        let mut vd = vec![5.0, 6.0, 7.0, 8.0];
+        let mut lsd = vec![0, 0];
+        sync_sparse_emb_moments_for_warmstart(&mut md, &mut vd, &mut lsd, 1000, 2, 2, 0.8, 0.995);
+        assert_eq!(lsd, vec![1000, 1000]);
+        assert_eq!(md, vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(vd, vec![5.0, 6.0, 7.0, 8.0]);
     }
 }

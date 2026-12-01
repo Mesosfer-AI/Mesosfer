@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import struct
 import sys
@@ -130,7 +131,8 @@ def convert_rust_checkpoint(
         )
 
     step = step_override if step_override is not None else int(meta_txt.get("step", "0"))
-    val_bpb = float(meta_txt["min_val_bpb"]) if "min_val_bpb" in meta_txt else None
+    raw_bpb = float(meta_txt["min_val_bpb"]) if "min_val_bpb" in meta_txt else None
+    val_bpb = raw_bpb if (raw_bpb is not None and math.isfinite(raw_bpb)) else None
 
     n_embd, n_head, n_kv_head, vocab_pad = resolve_dims(
         depth, aspect_ratio, head_dim, n_kv_head_arg, vocab_size

@@ -20,6 +20,7 @@ use model::{maybe_build_doc_ids, CkptMeta, GptConfig, GptModel, OptimHyperparams
 
 const B_REF: f64 = 524_288.0; // 2^19 reference batch size
 const L4_PEAK_BF16_FLOPS: f64 = 121e12;
+const TRAIN_REFILL_BATCH_SIZE: usize = 32;
 
 struct Args {
     pretok_dir: Option<PathBuf>,
@@ -135,6 +136,11 @@ fn parse_bool_flag(val: &str) -> bool {
 
 fn parse_args() -> Args {
     let mut args = Args::default();
+    let mut explicit_wd = false;
+    let mut explicit_init_lr_frac = false;
+    let mut explicit_warmdown = false;
+    let mut explicit_final_lr = false;
+    let mut explicit_buf = false;
     let argv: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < argv.len() {
@@ -181,12 +187,21 @@ fn parse_args() -> Args {
             "--num-iterations" => args.num_iterations = val.parse().unwrap(),
             "--stop-after-step" => args.stop_after_step = Some(val.parse().unwrap()),
             "--warmup-steps" => args.warmup_steps = val.parse().unwrap(),
-            "--warmdown-ratio" => args.warmdown_ratio = val.parse().unwrap(),
-            "--final-lr-frac" => args.final_lr_frac = val.parse().unwrap(),
+            "--warmdown-ratio" => {
+                args.warmdown_ratio = val.parse().unwrap();
+                explicit_warmdown = true;
+            }
+            "--final-lr-frac" => {
+                args.final_lr_frac = val.parse().unwrap();
+                explicit_final_lr = true;
+            }
             "--eval-every" => args.eval_every = val.parse().unwrap(),
             "--eval-tokens" => args.eval_tokens = val.parse().unwrap(),
             "--eval-shuffle-seed" => args.eval_shuffle_seed = val.parse().unwrap(),
-            "--buffer-size" => args.buffer_size = val.parse().unwrap(),
+            "--buffer-size" => {
+                args.buffer_size = val.parse().unwrap();
+                explicit_buf = true;
+            }
             "--shuffle-seed" => args.shuffle_seed = val.parse().unwrap(),
             "--doc-mask" => args.doc_mask = parse_bool_flag(&val),
             "--zero-drop" => args.zero_drop = parse_bool_flag(&val),
@@ -194,13 +209,19 @@ fn parse_args() -> Args {
             "--sft-mode" => args.sft_mode = parse_bool_flag(&val),
             "--sft-epochs" => args.sft_epochs = val.parse().unwrap(),
             "--load-optim" => args.load_optim = parse_bool_flag(&val),
-            "--init-lr-frac" => args.init_lr_frac = val.parse().unwrap(),
+            "--init-lr-frac" => {
+                args.init_lr_frac = val.parse().unwrap();
+                explicit_init_lr_frac = true;
+            }
             "--fa25" => args.fa25 = parse_bool_flag(&val),
             "--fp8" => args.fp8 = parse_bool_flag(&val),
             "--fp8-head" => args.fp8_head = parse_bool_flag(&val),
             "--fp8-fast-accum" => args.fp8_fast_accum = parse_bool_flag(&val),
             "--grad-clip" => args.grad_clip = val.parse().unwrap(),
-            "--weight-decay" => args.weight_decay = val.parse().unwrap(),
+            "--weight-decay" => {
+                args.weight_decay = val.parse().unwrap();
+                explicit_wd = true;
+            }
             "--embedding-lr" => args.embedding_lr = val.parse().unwrap(),
             "--unembedding-lr" => args.unembedding_lr = val.parse().unwrap(),
             "--matrix-lr" => args.matrix_lr = val.parse().unwrap(),
@@ -219,6 +240,23 @@ fn parse_args() -> Args {
             other => panic!("Unknown flag: {}", other),
         }
         i += 1;
+    }
+    if args.sft_mode {
+        if !explicit_wd {
+            args.weight_decay = 0.0;
+        }
+        if !explicit_init_lr_frac {
+            args.init_lr_frac = 0.8;
+        }
+        if !explicit_warmdown {
+            args.warmdown_ratio = 0.5;
+        }
+        if !explicit_final_lr {
+            args.final_lr_frac = 0.0;
+        }
+        if !explicit_buf {
+            args.buffer_size = 100;
+        }
     }
     args
 }
@@ -312,23 +350,43 @@ fn evaluate_bpb(
     let mut tgt = vec![0i32; b * t];
     let mut total_nats = 0.0f64;
     let mut total_bytes = 0i64;
-    for _ in 0..eval_steps {
-        if sft_mode {
-            val_loader
-                .fill_next_batch_sft_i32(&mut raw)
-                .expect("fill validation SFT batch");
+    if sft_mode {
+        // Evaluate every held-out validation conversation sequentially once (zero starvation).
+        while val_loader
+            .fill_next_batch_sft_val_i32(&mut raw)
+            .expect("fill validation SFT batch")
+        {
             split_inputs_targets_sft(&raw, b, t, &mut idx, &mut tgt);
-        } else {
+            let docs = maybe_build_doc_ids(use_doc_mask, &idx, b, t, bos_token_id);
+            let (n, by) = model.eval_forward_bpb_batch(
+                &idx,
+                &tgt,
+                tok_bytes_dev,
+                docs.as_deref(),
+                cublas,
+                stream,
+            );
+            total_nats += n;
+            total_bytes += by;
+        }
+    } else {
+        for _ in 0..eval_steps {
             val_loader
                 .fill_next_batch_i32(&mut raw)
                 .expect("fill validation batch");
             split_inputs_targets(&raw, b, t, &mut idx, &mut tgt);
+            let docs = maybe_build_doc_ids(use_doc_mask, &idx, b, t, bos_token_id);
+            let (n, by) = model.eval_forward_bpb_batch(
+                &idx,
+                &tgt,
+                tok_bytes_dev,
+                docs.as_deref(),
+                cublas,
+                stream,
+            );
+            total_nats += n;
+            total_bytes += by;
         }
-        let docs = maybe_build_doc_ids(use_doc_mask, &idx, b, t, bos_token_id);
-        let (n, by) =
-            model.eval_forward_bpb_batch(&idx, &tgt, tok_bytes_dev, docs.as_deref(), cublas, stream);
-        total_nats += n;
-        total_bytes += by;
     }
     if total_bytes == 0 {
         f64::INFINITY
@@ -401,7 +459,7 @@ fn main() {
             1,
             0,
             1,
-            16,
+            TRAIN_REFILL_BATCH_SIZE,
             args.buffer_size,
             args.shuffle_seed,
         )
@@ -616,7 +674,7 @@ fn main() {
             1,
             0,
             1,
-            32,
+            TRAIN_REFILL_BATCH_SIZE,
             buf_sz,
             shuf_seed,
         )

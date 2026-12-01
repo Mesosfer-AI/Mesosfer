@@ -15,15 +15,20 @@ use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+use arrow_array::types::{
+    ArrowDictionaryKeyType, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type,
+    UInt64Type, UInt8Type,
+};
 use arrow_array::{
-    Array, BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array,
-    LargeListArray, LargeStringArray, ListArray, StringArray, StringViewArray, StructArray,
-    UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Array, BinaryArray, BooleanArray, DictionaryArray, FixedSizeListArray, Float32Array,
+    Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeBinaryArray, LargeListArray,
+    LargeListViewArray, LargeStringArray, ListArray, ListViewArray, MapArray, StringArray,
+    StringViewArray, StructArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
 use bytes::Bytes;
 use clap::Parser;
@@ -37,7 +42,7 @@ use regex::Regex;
 use reqwest::blocking::Client;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Number, Value};
+use serde_json::{Map, Number, Value};
 use tiktoken_rs::{CoreBPE, Rank};
 
 const MAX_SFT_CONV_CHARS: usize = 28_000;
@@ -47,6 +52,30 @@ const NCTK_MAGIC: &[u8; 4] = b"NCTK";
 const FORMAT_VERSION: u32 = 1;
 const HEADER_LEN: usize = 32;
 const SFT_UNSUP_BIT: u32 = 0x4000_0000;
+
+const FORBIDDEN_SPECIAL_TOKENS: &[&str] = &[
+    "<|bos|>",
+    "<|user_start|>",
+    "<|user_end|>",
+    "<|assistant_start|>",
+    "<|assistant_end|>",
+    "<|think_start|>",
+    "<|think_end|>",
+    "<|output_start|>",
+    "<|output_end|>",
+    "<|tool_start|>",
+    "<|tool_end|>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|eot_id|>",
+    "<|endoftext|>",
+];
+
+#[derive(Serialize)]
+struct ToolCallPayload<'a> {
+    name: &'a str,
+    arguments: &'a Value,
+}
 
 const DEFAULT_SOURCES: &str = concat!(
     "primus_instruct,primus_reasoning,aquilax_security_reasoning,vyber_cybersec,",
@@ -85,8 +114,8 @@ struct Args {
     #[arg(long, default_value_t = 8192)]
     max_seq_len: usize,
 
-    /// Number of parallel HTTP download / parse worker threads
-    #[arg(long, default_value_t = 12)]
+    /// Number of parallel HTTP download / parse worker threads (keep <=4-6 to avoid HF 429)
+    #[arg(long, default_value_t = 4)]
     workers: usize,
 
     /// Number of strided output train shards
@@ -555,17 +584,85 @@ fn normalize_assistant_thinking(content: MsgContent, re: &ConvertersRegex) -> Ms
 fn conversation_char_len(msgs: &[Message]) -> usize {
     msgs.iter()
         .map(|m| match &m.content {
-            MsgContent::Text(s) => s.len(),
-            MsgContent::Parts(ps) => ps.iter().map(|p| p.text.len()).sum(),
+            MsgContent::Text(s) => s.chars().count(),
+            MsgContent::Parts(ps) => ps.iter().map(|p| p.text.chars().count()).sum(),
         })
         .sum()
+}
+
+fn contains_special_token_leak(s: &str) -> bool {
+    if !s.contains("<|") {
+        return false;
+    }
+    FORBIDDEN_SPECIAL_TOKENS.iter().any(|tok| s.contains(tok))
+}
+
+fn has_repetition_loop(s: &str) -> bool {
+    // 1. 4+ consecutive identical >=20-char lines
+    let mut prev_line = "";
+    let mut line_run = 0usize;
+    for raw in s.lines() {
+        let line = raw.trim();
+        if line.chars().count() >= 20 && line == prev_line {
+            line_run += 1;
+            if line_run >= 4 {
+                return true;
+            }
+        } else {
+            prev_line = line;
+            line_run = 1;
+        }
+    }
+
+    // 2. >=24-byte substring repeated >=5x consecutively (zero-allocation anchor scan)
+    let b = s.as_bytes();
+    if b.len() < 120 {
+        return false;
+    }
+    let mut p = 0usize;
+    while p + 120 <= b.len() {
+        let needle = &b[p..p + 24];
+        let search_end = (p + 280).min(b.len());
+        if search_end >= p + 48 {
+            let hay = &b[p + 24..search_end];
+            for off in 0..=hay.len().saturating_sub(24) {
+                if hay[off..off + 4] == needle[0..4] && &hay[off..off + 24] == needle {
+                    let period = 24 + off;
+                    let mut start = p;
+                    let mut back = 0usize;
+                    while start > 0
+                        && back < 24
+                        && start + period <= b.len()
+                        && b[start - 1] == b[start - 1 + period]
+                    {
+                        start -= 1;
+                        back += 1;
+                    }
+                    if start + 5 * period <= b.len()
+                        && b[start..start + 4 * period] == b[start + period..start + 5 * period]
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        p += 24;
+    }
+    false
 }
 
 fn is_valid_conversation(msgs: &[Message]) -> bool {
     if msgs.len() < 2 {
         return false;
     }
-    let start_idx = if msgs[0].role == "system" { 1 } else { 0 };
+    let start_idx = if msgs[0].role == "system" {
+        match &msgs[0].content {
+            MsgContent::Text(s) if !s.trim().is_empty() && !contains_special_token_leak(s) => 1,
+            _ => return false,
+        }
+    } else {
+        0
+    };
     let body = &msgs[start_idx..];
     if body.len() < 2 || body.len() % 2 != 0 {
         return false;
@@ -577,7 +674,10 @@ fn is_valid_conversation(msgs: &[Message]) -> bool {
         }
         match &m.content {
             MsgContent::Text(s) => {
-                if s.trim().is_empty() {
+                if s.trim().is_empty() || contains_special_token_leak(s) {
+                    return false;
+                }
+                if expected == "assistant" && has_repetition_loop(s) {
                     return false;
                 }
             }
@@ -585,10 +685,35 @@ fn is_valid_conversation(msgs: &[Message]) -> bool {
                 if expected == "user" || ps.is_empty() {
                     return false;
                 }
+                let mut has_supervised = false;
+                let mut prev_tool: Option<&str> = None;
                 for p in ps {
                     if !matches!(p.kind.as_str(), "text" | "think" | "tool" | "tool_output") {
                         return false;
                     }
+                    if contains_special_token_leak(&p.text) {
+                        return false;
+                    }
+                    if matches!(p.kind.as_str(), "text" | "think" | "tool") {
+                        let t = p.text.trim();
+                        if t.is_empty() || has_repetition_loop(&p.text) {
+                            return false;
+                        }
+                        has_supervised = true;
+                        if p.kind == "tool" {
+                            if prev_tool == Some(t) {
+                                return false;
+                            }
+                            prev_tool = Some(t);
+                        } else {
+                            prev_tool = None;
+                        }
+                    } else {
+                        prev_tool = None;
+                    }
+                }
+                if !has_supervised || !matches!(ps.last().unwrap().kind.as_str(), "text" | "tool") {
+                    return false;
                 }
             }
         }
@@ -596,7 +721,11 @@ fn is_valid_conversation(msgs: &[Message]) -> bool {
     true
 }
 
-fn sanitize_and_validate(mut msgs: Vec<Message>, re: &ConvertersRegex) -> Option<Vec<Message>> {
+fn sanitize_and_validate(
+    mut msgs: Vec<Message>,
+    re: &ConvertersRegex,
+    apply_char_cap: bool,
+) -> Option<Vec<Message>> {
     for m in &mut msgs {
         if m.role == "assistant" {
             let old = std::mem::replace(&mut m.content, MsgContent::Text(String::new()));
@@ -606,7 +735,7 @@ fn sanitize_and_validate(mut msgs: Vec<Message>, re: &ConvertersRegex) -> Option
     if !is_valid_conversation(&msgs) {
         return None;
     }
-    if conversation_char_len(&msgs) > MAX_SFT_CONV_CHARS {
+    if apply_char_cap && conversation_char_len(&msgs) > MAX_SFT_CONV_CHARS {
         return None;
     }
     Some(msgs)
@@ -635,6 +764,24 @@ fn get_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
     None
 }
 
+fn get_str_any<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    for &k in keys {
+        if let Some(s) = obj.get(k).and_then(|v| v.as_str()) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn get_non_null_array<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Vec<Value>> {
+    for &k in keys {
+        if let Some(Value::Array(arr)) = obj.get(k) {
+            return Some(arr);
+        }
+    }
+    None
+}
+
 fn extract_messages_array(obj: &Map<String, Value>) -> Option<&Vec<Value>> {
     for key in ["messages", "conversations", "conversation", "dialogue"] {
         if let Some(Value::Array(arr)) = obj.get(key) {
@@ -650,22 +797,12 @@ fn convert_raw_messages(raw: &[Value]) -> Option<Vec<Message>> {
     let mut out = Vec::new();
     for item in raw {
         let obj = item.as_object()?;
-        let role_raw = obj
-            .get("role")
-            .or_else(|| obj.get("from"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let role_raw = get_str(obj, &["role", "from"]).unwrap_or("");
         let role = match normalize_role(role_raw) {
             Some(r) => r,
             None => continue,
         };
-        let content = obj
-            .get("content")
-            .or_else(|| obj.get("value"))
-            .or_else(|| obj.get("text"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
+        let content = get_str(obj, &["content", "value", "text"]).unwrap_or("").trim();
         if content.is_empty() {
             continue;
         }
@@ -692,11 +829,7 @@ fn convert_messages(obj: &Map<String, Value>) -> Option<Vec<Message>> {
 }
 
 fn convert_dpo_to_sft(obj: &Map<String, Value>) -> Option<Vec<Message>> {
-    if let Some(Value::Array(arr)) = obj
-        .get("chosen")
-        .or_else(|| obj.get("accepted"))
-        .or_else(|| obj.get("response"))
-    {
+    if let Some(arr) = get_non_null_array(obj, &["chosen", "accepted", "response"]) {
         return convert_raw_messages(arr);
     }
     let prompt = get_str(obj, &["prompt", "instruction", "question"])?;
@@ -751,22 +884,12 @@ fn convert_aquilax_reasoning(obj: &Map<String, Value>) -> Option<Vec<Message>> {
     let mut out = Vec::new();
     for item in raw {
         let m = item.as_object()?;
-        let role_raw = m
-            .get("role")
-            .or_else(|| m.get("from"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let role_raw = get_str(m, &["role", "from"]).unwrap_or("");
         let role = match normalize_role(role_raw) {
             Some(r) => r,
             None => continue,
         };
-        let content = m
-            .get("content")
-            .or_else(|| m.get("value"))
-            .or_else(|| m.get("text"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
+        let content = get_str(m, &["content", "value", "text"]).unwrap_or("").trim();
         if content.is_empty() {
             continue;
         }
@@ -855,8 +978,15 @@ fn convert_function_calling(obj: &Map<String, Value>) -> Option<Vec<Message>> {
     for ans in answers {
         if let Some(ao) = ans.as_object() {
             if let Some(name) = ao.get("name").and_then(|v| v.as_str()) {
-                let args = ao.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let call = json!({"name": name, "arguments": args});
+                let name = name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let args = ao
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                let call = ToolCallPayload { name, arguments: &args };
                 parts.push(Part {
                     kind: "tool".into(),
                     text: serde_json::to_string(&call).ok()?,
@@ -924,13 +1054,16 @@ fn flush_parts(parts: &mut Vec<Part>, out: &mut Vec<Message>) {
 fn parse_tool_part(payload: &str) -> Option<Part> {
     let v: Value = serde_json::from_str(payload).ok()?;
     let obj = v.as_object()?;
-    let name = obj.get("name")?.as_str()?;
+    let name = obj.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
     let args = match obj.get("arguments") {
         None => Value::Object(Map::new()),
         Some(Value::Object(m)) => Value::Object(m.clone()),
         Some(_) => return None,
     };
-    let call = json!({"name": name, "arguments": args});
+    let call = ToolCallPayload { name, arguments: &args };
     Some(Part {
         kind: "tool".into(),
         text: serde_json::to_string(&call).ok()?,
@@ -948,11 +1081,8 @@ fn convert_sharegpt_tool_calls(obj: &Map<String, Value>, re: &ConvertersRegex) -
 
     for turn in convs {
         let to = turn.as_object()?;
-        let role = to
-            .get("from")
-            .or_else(|| to.get("role"))
-            .and_then(|v| v.as_str())?;
-        let value = match to.get("value").or_else(|| to.get("content")).and_then(|v| v.as_str()) {
+        let role = get_str(to, &["from", "role"])?;
+        let value = match get_str_any(to, &["value", "content"]) {
             Some(s) => s,
             None => continue,
         };
@@ -1103,18 +1233,22 @@ fn convert_openai_tool_calls(obj: &Map<String, Value>) -> Option<Vec<Message>> {
                     }
                 }
                 if let Some(tc_val) = m.get("tool_calls") {
-                    if !tc_val.is_null() {
+                    let is_empty_str = matches!(tc_val, Value::String(s) if s.trim().is_empty());
+                    if !tc_val.is_null() && !is_empty_str {
                         let parsed = maybe_parse_json(Some(tc_val))?;
                         let arr = parsed.as_array()?;
                         for call in arr {
                             let co = call.as_object()?;
                             let fn_obj = co.get("function").and_then(|v| v.as_object())?;
-                            let name = fn_obj.get("name").and_then(|v| v.as_str())?;
+                            let name = fn_obj.get("name").and_then(|v| v.as_str())?.trim();
+                            if name.is_empty() {
+                                return None;
+                            }
                             let args_val = maybe_parse_json(fn_obj.get("arguments"))?;
                             if !args_val.is_object() {
                                 return None;
                             }
-                            let payload = json!({"name": name, "arguments": args_val});
+                            let payload = ToolCallPayload { name, arguments: &args_val };
                             parts.push(Part {
                                 kind: "tool".into(),
                                 text: serde_json::to_string(&payload).ok()?,
@@ -1164,12 +1298,20 @@ fn convert_row(row: &Value, fmt: Fmt, re: &ConvertersRegex) -> Option<Vec<Messag
             .or_else(|| convert_system_user_assistant(obj))
             .or_else(|| convert_instruction_answer(obj)),
     }?;
-    sanitize_and_validate(raw, re)
+    sanitize_and_validate(raw, re, true)
 }
 
 // =============================================================================
 // Universal Arrow -> serde_json::Value Row Decoder (Nested List<Struct>, etc.)
 // =============================================================================
+
+static WARNED_ARROW_TYPE: AtomicBool = AtomicBool::new(false);
+
+fn dict_value_at<K: ArrowDictionaryKeyType>(col: &dyn Array, row: usize) -> Option<Value> {
+    let dict = col.as_any().downcast_ref::<DictionaryArray<K>>()?;
+    let key = dict.key(row)?;
+    Some(arrow_value_at(dict.values().as_ref(), key))
+}
 
 fn arrow_value_at(col: &dyn Array, row: usize) -> Value {
     if col.is_null(row) {
@@ -1183,6 +1325,12 @@ fn arrow_value_at(col: &dyn Array, row: usize) -> Value {
     }
     if let Some(a) = col.as_any().downcast_ref::<StringViewArray>() {
         return Value::String(a.value(row).to_string());
+    }
+    if let Some(a) = col.as_any().downcast_ref::<BinaryArray>() {
+        return Value::String(String::from_utf8_lossy(a.value(row)).into_owned());
+    }
+    if let Some(a) = col.as_any().downcast_ref::<LargeBinaryArray>() {
+        return Value::String(String::from_utf8_lossy(a.value(row)).into_owned());
     }
     if let Some(a) = col.as_any().downcast_ref::<BooleanArray>() {
         return Value::Bool(a.value(row));
@@ -1250,6 +1398,70 @@ fn arrow_value_at(col: &dyn Array, row: usize) -> Value {
         }
         return Value::Array(arr);
     }
+    if let Some(a) = col.as_any().downcast_ref::<FixedSizeListArray>() {
+        let sz = a.value_length() as usize;
+        let start = row * sz;
+        let vals = a.values();
+        let mut arr = Vec::with_capacity(sz);
+        for i in start..start + sz {
+            arr.push(arrow_value_at(vals.as_ref(), i));
+        }
+        return Value::Array(arr);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<ListViewArray>() {
+        let start = a.offsets()[row] as usize;
+        let len = a.sizes()[row] as usize;
+        let vals = a.values();
+        let mut arr = Vec::with_capacity(len);
+        for i in start..start + len {
+            arr.push(arrow_value_at(vals.as_ref(), i));
+        }
+        return Value::Array(arr);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<LargeListViewArray>() {
+        let start = a.offsets()[row] as usize;
+        let len = a.sizes()[row] as usize;
+        let vals = a.values();
+        let mut arr = Vec::with_capacity(len);
+        for i in start..start + len {
+            arr.push(arrow_value_at(vals.as_ref(), i));
+        }
+        return Value::Array(arr);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<MapArray>() {
+        let offs = a.value_offsets();
+        let start = offs[row] as usize;
+        let end = offs[row + 1] as usize;
+        let keys = a.keys();
+        let vals = a.values();
+        let mut m = Map::with_capacity(end.saturating_sub(start));
+        for i in start..end {
+            let k = match arrow_value_at(keys.as_ref(), i) {
+                Value::String(s) => s,
+                Value::Null => continue,
+                other => other.to_string(),
+            };
+            m.insert(k, arrow_value_at(vals.as_ref(), i));
+        }
+        return Value::Object(m);
+    }
+    if let Some(v) = dict_value_at::<Int8Type>(col, row)
+        .or_else(|| dict_value_at::<Int16Type>(col, row))
+        .or_else(|| dict_value_at::<Int32Type>(col, row))
+        .or_else(|| dict_value_at::<Int64Type>(col, row))
+        .or_else(|| dict_value_at::<UInt8Type>(col, row))
+        .or_else(|| dict_value_at::<UInt16Type>(col, row))
+        .or_else(|| dict_value_at::<UInt32Type>(col, row))
+        .or_else(|| dict_value_at::<UInt64Type>(col, row))
+    {
+        return v;
+    }
+    if !WARNED_ARROW_TYPE.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[WARN] arrow_value_at: unsupported Arrow DataType {:?}, returning null",
+            col.data_type()
+        );
+    }
     Value::Null
 }
 
@@ -1264,7 +1476,33 @@ struct HfTreeEntry {
     path: String,
 }
 
-fn load_hf_token() -> Option<String> {
+fn parse_dotenv_hf_token(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let key = k.trim();
+        if key != "HF_TOKEN" && key != "HUGGING_FACE_HUB_TOKEN" {
+            continue;
+        }
+        let val = v
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string();
+        if !val.is_empty() && val != "your_hugging_face_token_here" {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn load_hf_token(repo_dir: &Path) -> Option<String> {
     for var in ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"] {
         if let Ok(tok) = std::env::var(var) {
             let t = tok.trim().to_string();
@@ -1273,16 +1511,39 @@ fn load_hf_token() -> Option<String> {
             }
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let p = PathBuf::from(home).join(".cache/huggingface/token");
-        if let Ok(tok) = fs::read_to_string(p) {
-            let t = tok.trim().to_string();
-            if !t.is_empty() {
-                return Some(t);
+    if let Some(tok) = parse_dotenv_hf_token(&repo_dir.join(".env")) {
+        return Some(tok);
+    }
+    for home_var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(home_var) {
+            let p = PathBuf::from(home).join(".cache/huggingface/token");
+            if let Ok(tok) = fs::read_to_string(p) {
+                let t = tok.trim().to_string();
+                if !t.is_empty() && t != "your_hugging_face_token_here" {
+                    return Some(t);
+                }
             }
         }
     }
     None
+}
+
+fn encode_hf_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 16);
+    for (idx, seg) in path.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        for &b in seg.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{:02X}", b);
+            }
+        }
+    }
+    out
 }
 
 fn parse_next_link(header: &str) -> Option<String> {
@@ -1305,7 +1566,7 @@ fn list_hf_tree(
     rev_encoded: &str,
     subpath: &str,
 ) -> Result<Vec<String>> {
-    let clean = subpath.trim_matches('/');
+    let clean = encode_hf_path(subpath.trim_matches('/'));
     let mut url = if clean.is_empty() {
         format!("https://huggingface.co/api/datasets/{repo}/tree/{rev_encoded}?recursive=true")
     } else {
@@ -1340,6 +1601,41 @@ fn list_hf_tree(
     Ok(out)
 }
 
+fn path_split_tokens(path: &str) -> (Vec<String>, Vec<String>) {
+    let low = path.to_ascii_lowercase();
+    let mut segs: Vec<&str> = low.split('/').filter(|s| !s.is_empty()).collect();
+    let file = segs.pop().unwrap_or("");
+    let dirs: Vec<String> = segs.into_iter().map(|s| s.to_string()).collect();
+    let file_tokens: Vec<String> = file
+        .split(|c: char| matches!(c, '_' | '-' | '.'))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    (dirs, file_tokens)
+}
+
+fn has_non_train_split_token(dirs: &[String], file_tokens: &[String]) -> bool {
+    const NON_TRAIN: &[&str] = &["test", "tests", "val", "valid", "validation", "dev", "eval"];
+    dirs.iter().any(|d| NON_TRAIN.contains(&d.as_str()))
+        || file_tokens.iter().any(|t| NON_TRAIN.contains(&t.as_str()))
+}
+
+fn matches_split_name(dirs: &[String], file_tokens: &[String], split_low: &str) -> bool {
+    if dirs.iter().any(|d| d == split_low) {
+        return true;
+    }
+    let split_toks: Vec<&str> = split_low
+        .split(|c: char| matches!(c, '_' | '-'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if split_toks.is_empty() || file_tokens.len() < split_toks.len() {
+        return false;
+    }
+    file_tokens
+        .windows(split_toks.len())
+        .any(|w| w.iter().zip(split_toks.iter()).all(|(a, b)| a == b))
+}
+
 fn filter_data_files(files: &[String], split: &str) -> Vec<String> {
     let is_data = |p: &str| {
         let low = p.to_ascii_lowercase();
@@ -1360,24 +1656,28 @@ fn filter_data_files(files: &[String], split: &str) -> Vec<String> {
     if !parquets.is_empty() {
         cands = parquets;
     }
-    // Filter by split name if any file matches the split token
     let split_low = split.to_ascii_lowercase();
     let split_matched: Vec<String> = cands
         .iter()
         .filter(|p| {
-            let low = p.to_ascii_lowercase();
-            low.contains(&split_low) && !low.contains("test") && !low.contains("val")
+            let (dirs, ftoks) = path_split_tokens(p);
+            matches_split_name(&dirs, &ftoks, &split_low)
+                && (split_low != "train" || !has_non_train_split_token(&dirs, &ftoks))
         })
         .cloned()
         .collect();
     if !split_matched.is_empty() {
         return split_matched;
     }
+    // For non-"train" splits (e.g. train_sft, tool_calling, knowledge_agent), never fall back across splits.
+    if split_low != "train" {
+        return Vec::new();
+    }
     let no_test: Vec<String> = cands
         .iter()
         .filter(|p| {
-            let low = p.to_ascii_lowercase();
-            !low.contains("test") && !low.contains("validation")
+            let (dirs, ftoks) = path_split_tokens(p);
+            !has_non_train_split_token(&dirs, &ftoks)
         })
         .cloned()
         .collect();
@@ -1393,7 +1693,11 @@ fn resolve_source_urls(client: &Client, token: Option<&str>, spec: &SourceSpec) 
             .map(|p| {
                 (
                     (*p).to_string(),
-                    format!("https://huggingface.co/datasets/{}/resolve/main/{p}", spec.hf_name),
+                    format!(
+                        "https://huggingface.co/datasets/{}/resolve/main/{}",
+                        spec.hf_name,
+                        encode_hf_path(p)
+                    ),
                 )
             })
             .collect());
@@ -1412,13 +1716,38 @@ fn resolve_source_urls(client: &Client, token: Option<&str>, spec: &SourceSpec) 
                     .into_iter()
                     .map(|p| {
                         let url = format!(
-                            "https://huggingface.co/datasets/{}/resolve/refs%2Fconvert%2Fparquet/{p}",
-                            spec.hf_name
+                            "https://huggingface.co/datasets/{}/resolve/refs%2Fconvert%2Fparquet/{}",
+                            spec.hf_name,
+                            encode_hf_path(&p)
                         );
                         (p, url)
                     })
                     .collect());
             }
+        }
+        // If a specific subset was requested, try main/<subset> before failing — never silently mix all subsets.
+        if let Some(subset) = spec.hf_subset {
+            if let Ok(files) = list_hf_tree(client, token, spec.hf_name, "main", subset) {
+                let picked = filter_data_files(&files, spec.split);
+                if !picked.is_empty() {
+                    return Ok(picked
+                        .into_iter()
+                        .map(|p| {
+                            let url = format!(
+                                "https://huggingface.co/datasets/{}/resolve/main/{}",
+                                spec.hf_name,
+                                encode_hf_path(&p)
+                            );
+                            (p, url)
+                        })
+                        .collect());
+                }
+            }
+            return Err(anyhow!(
+                "No data files found for subset '{subset}' split '{}' in {}",
+                spec.split,
+                spec.hf_name
+            ));
         }
     }
 
@@ -1429,7 +1758,11 @@ fn resolve_source_urls(client: &Client, token: Option<&str>, spec: &SourceSpec) 
             return Ok(picked
                 .into_iter()
                 .map(|p| {
-                    let url = format!("https://huggingface.co/datasets/{}/resolve/main/{p}", spec.hf_name);
+                    let url = format!(
+                        "https://huggingface.co/datasets/{}/resolve/main/{}",
+                        spec.hf_name,
+                        encode_hf_path(&p)
+                    );
                     (p, url)
                 })
                 .collect());
@@ -1440,14 +1773,19 @@ fn resolve_source_urls(client: &Client, token: Option<&str>, spec: &SourceSpec) 
     let files = list_hf_tree(client, token, spec.hf_name, "refs%2Fconvert%2Fparquet", "")?;
     let picked = filter_data_files(&files, spec.split);
     if picked.is_empty() {
-        return Err(anyhow!("No supported data files found for {}", spec.hf_name));
+        return Err(anyhow!(
+            "No supported data files found for {} split '{}'",
+            spec.hf_name,
+            spec.split
+        ));
     }
     Ok(picked
         .into_iter()
         .map(|p| {
             let url = format!(
-                "https://huggingface.co/datasets/{}/resolve/refs%2Fconvert%2Fparquet/{p}",
-                spec.hf_name
+                "https://huggingface.co/datasets/{}/resolve/refs%2Fconvert%2Fparquet/{}",
+                spec.hf_name,
+                encode_hf_path(&p)
             );
             (p, url)
         })
@@ -1456,18 +1794,48 @@ fn resolve_source_urls(client: &Client, token: Option<&str>, spec: &SourceSpec) 
 
 fn download_bytes(client: &Client, token: Option<&str>, url: &str) -> Result<Bytes> {
     let mut last_err = None;
-    for attempt in 0..4 {
+    for attempt in 0..6u32 {
         let mut req = client.get(url);
         if let Some(t) = token {
             req = req.bearer_auth(t);
         }
+        let mut retry_after_secs: Option<u64> = None;
         match req.send() {
-            Ok(resp) if resp.status().is_success() => match resp.bytes() {
-                Ok(b) => return Ok(b),
-                Err(e) => last_err = Some(anyhow!("{e}")),
-            },
+            Ok(resp) if resp.status().is_success() => {
+                let expected_len = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok());
+                let is_encoded = resp.headers().contains_key(reqwest::header::CONTENT_ENCODING);
+                match resp.bytes() {
+                    Ok(b) => {
+                        if let Some(exp) = expected_len {
+                            if !is_encoded && b.len() as u64 != exp {
+                                last_err = Some(anyhow!(
+                                    "Truncated download for {url}: got {} bytes, expected {exp}",
+                                    b.len()
+                                ));
+                            } else {
+                                return Ok(b);
+                            }
+                        } else {
+                            return Ok(b);
+                        }
+                    }
+                    Err(e) => last_err = Some(anyhow!("{e}")),
+                }
+            }
             Ok(resp) => {
                 let st = resp.status();
+                if matches!(st.as_u16(), 429 | 503) {
+                    retry_after_secs = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|s| s.clamp(1, 60));
+                }
                 last_err = Some(anyhow!("HTTP {st} for {url}"));
                 if matches!(st.as_u16(), 401 | 403 | 404) {
                     break;
@@ -1475,7 +1843,12 @@ fn download_bytes(client: &Client, token: Option<&str>, url: &str) -> Result<Byt
             }
             Err(e) => last_err = Some(anyhow!("{e}")),
         }
-        std::thread::sleep(Duration::from_millis(400 * (1 << attempt)));
+        let jitter_ms = (hash_str(url) ^ (attempt as u64 * 0x9E37_79B9)) % 400;
+        let delay = match retry_after_secs {
+            Some(secs) => Duration::from_secs(secs) + Duration::from_millis(jitter_ms),
+            None => Duration::from_millis(500u64.saturating_mul(1u64 << attempt.min(5)) + jitter_ms),
+        };
+        std::thread::sleep(delay);
     }
     Err(last_err.unwrap_or_else(|| anyhow!("Download failed: {url}")))
 }
@@ -1492,25 +1865,25 @@ fn ingest_value_row(
     spec: &SourceSpec,
     re: &ConvertersRegex,
     seen: &mut FxHashSet<u64>,
-    out_convs: &mut Vec<Vec<Message>>,
+    count: &mut usize,
     writer: &mut BufWriter<File>,
-) -> bool {
-    if out_convs.len() >= spec.max_rows {
-        return false;
+) -> Result<bool> {
+    if *count >= spec.max_rows {
+        return Ok(false);
     }
     let Some(msgs) = convert_row(val, spec.fmt, re) else {
-        return true;
+        return Ok(true);
     };
     let Ok(line) = serde_json::to_string(&msgs) else {
-        return true;
+        return Ok(true);
     };
     let h = hash_str(&line);
     if !seen.insert(h) {
-        return true;
+        return Ok(true);
     }
-    let _ = writeln!(writer, "{line}");
-    out_convs.push(msgs);
-    out_convs.len() < spec.max_rows
+    writeln!(writer, "{line}")?;
+    *count += 1;
+    Ok(*count < spec.max_rows)
 }
 
 fn process_downloaded_file(
@@ -1519,7 +1892,7 @@ fn process_downloaded_file(
     spec: &SourceSpec,
     re: &ConvertersRegex,
     seen: &mut FxHashSet<u64>,
-    out_convs: &mut Vec<Vec<Message>>,
+    count: &mut usize,
     writer: &mut BufWriter<File>,
 ) -> Result<()> {
     let low = path.to_ascii_lowercase();
@@ -1527,7 +1900,7 @@ fn process_downloaded_file(
         let builder = ParquetRecordBatchReaderBuilder::try_new(data)?;
         let reader = builder.with_batch_size(2048).build()?;
         for batch_res in reader {
-            if out_convs.len() >= spec.max_rows {
+            if *count >= spec.max_rows {
                 break;
             }
             let batch = batch_res?;
@@ -1541,7 +1914,7 @@ fn process_downloaded_file(
                         arrow_value_at(batch.column(ci).as_ref(), row_i),
                     );
                 }
-                if !ingest_value_row(&Value::Object(map), spec, re, seen, out_convs, writer) {
+                if !ingest_value_row(&Value::Object(map), spec, re, seen, count, writer)? {
                     return Ok(());
                 }
             }
@@ -1549,14 +1922,16 @@ fn process_downloaded_file(
         return Ok(());
     }
 
-    // Handle .jsonl, .json, .jsonl.gz, .json.gz
-    let raw_bytes: Vec<u8> = if low.ends_with(".gz") {
+    // Handle .jsonl, .json, .jsonl.gz, .json.gz (zero extra Vec copy when uncompressed)
+    let decompressed: Vec<u8>;
+    let raw_bytes: &[u8] = if low.ends_with(".gz") {
         let mut gz = MultiGzDecoder::new(&data[..]);
         let mut dec = Vec::new();
         gz.read_to_end(&mut dec)?;
-        dec
+        decompressed = dec;
+        &decompressed
     } else {
-        data.to_vec()
+        &data[..]
     };
 
     let first_non_ws = raw_bytes
@@ -1565,16 +1940,16 @@ fn process_downloaded_file(
         .find(|b| !b.is_ascii_whitespace());
 
     if first_non_ws == Some(b'[') {
-        let arr: Vec<Value> = serde_json::from_slice(&raw_bytes)?;
+        let arr: Vec<Value> = serde_json::from_slice(raw_bytes)?;
         for val in &arr {
-            if !ingest_value_row(val, spec, re, seen, out_convs, writer) {
+            if !ingest_value_row(val, spec, re, seen, count, writer)? {
                 break;
             }
         }
     } else {
-        let br = BufReader::new(&raw_bytes[..]);
+        let br = BufReader::new(raw_bytes);
         for line_res in br.lines() {
-            if out_convs.len() >= spec.max_rows {
+            if *count >= spec.max_rows {
                 break;
             }
             let line = match line_res {
@@ -1586,7 +1961,7 @@ fn process_downloaded_file(
                 continue;
             }
             if let Ok(val) = serde_json::from_str::<Value>(s) {
-                if !ingest_value_row(&val, spec, re, seen, out_convs, writer) {
+                if !ingest_value_row(&val, spec, re, seen, count, writer)? {
                     break;
                 }
             }
@@ -1595,7 +1970,11 @@ fn process_downloaded_file(
     Ok(())
 }
 
-fn load_jsonl_conversations(path: &Path, re: &ConvertersRegex) -> Result<Vec<Vec<Message>>> {
+fn load_jsonl_conversations(
+    path: &Path,
+    re: &ConvertersRegex,
+    apply_char_cap: bool,
+) -> Result<Vec<Vec<Message>>> {
     let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let br = BufReader::with_capacity(512 * 1024, f);
     let mut out = Vec::new();
@@ -1606,12 +1985,32 @@ fn load_jsonl_conversations(path: &Path, re: &ConvertersRegex) -> Result<Vec<Vec
             continue;
         }
         if let Ok(msgs) = serde_json::from_str::<Vec<Message>>(s) {
-            if let Some(valid) = sanitize_and_validate(msgs, re) {
+            if let Some(valid) = sanitize_and_validate(msgs, re, apply_char_cap) {
                 out.push(valid);
             }
         }
     }
     Ok(out)
+}
+
+fn has_valid_cached_jsonl(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else { return false };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    let Ok(f) = File::open(path) else { return false };
+    let br = BufReader::new(f);
+    for line_res in br.lines().take(16) {
+        let Ok(line) = line_res else { continue };
+        let s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if serde_json::from_str::<Vec<Message>>(s).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 fn fetch_or_load_external_source(
@@ -1620,63 +2019,62 @@ fn fetch_or_load_external_source(
     spec: &SourceSpec,
     repo_sft_dir: &Path,
     cache_dir: &Path,
+    tmp_dir: &Path,
     re: &ConvertersRegex,
-) -> (String, usize, Vec<Vec<Message>>) {
+) -> Option<(String, usize, PathBuf)> {
     let t0 = Instant::now();
-    // 1. Check cache_dir or repo/data/sft first
+    // 1. Check cache_dir or repo/data/sft first (streaming check, zero RAM retention)
     for cand in [cache_dir.join(spec.output_file), repo_sft_dir.join(spec.output_file)] {
-        if cand.is_file() && fs::metadata(&cand).map(|m| m.len() > 0).unwrap_or(false) {
-            if let Ok(convs) = load_jsonl_conversations(&cand, re) {
-                if !convs.is_empty() {
-                    println!(
-                        "  [CACHE] {:28} {:7} convs ({:.1}s) <- {}",
-                        spec.name,
-                        convs.len(),
-                        t0.elapsed().as_secs_f64(),
-                        cand.display()
-                    );
-                    return (spec.name.to_string(), spec.epochs, convs);
-                }
-            }
+        if has_valid_cached_jsonl(&cand) {
+            println!(
+                "  [CACHE] {:28} ready ({:.1}s) <- {}",
+                spec.name,
+                t0.elapsed().as_secs_f64(),
+                cand.display()
+            );
+            return Some((spec.name.to_string(), spec.epochs, cand));
         }
     }
 
     if spec.gated && token.is_none() {
         println!("  [SKIP]  {:28} gated dataset requires HF_TOKEN", spec.name);
-        return (spec.name.to_string(), spec.epochs, Vec::new());
+        return None;
     }
 
     let urls = match resolve_source_urls(client, token, spec) {
         Ok(u) => u,
         Err(e) => {
             println!("  [WARN]  {:28} list failed: {e}", spec.name);
-            return (spec.name.to_string(), spec.epochs, Vec::new());
+            return None;
         }
     };
 
-    let dst = cache_dir.join(spec.output_file);
-    let tmp = cache_dir.join(format!("{}.tmp", spec.output_file));
-    let Ok(f) = File::create(&tmp) else {
-        println!("  [WARN]  {:28} cannot create tmp file {}", spec.name, tmp.display());
-        return (spec.name.to_string(), spec.epochs, Vec::new());
+    // Write to fast local SSD tmp_dir first so Drive FUSE never sees partial writes
+    let local_tmp = tmp_dir.join(format!("{}.jsonl", spec.name));
+    let Ok(f) = File::create(&local_tmp) else {
+        println!("  [WARN]  {:28} cannot create tmp file {}", spec.name, local_tmp.display());
+        return None;
     };
     let mut writer = BufWriter::with_capacity(512 * 1024, f);
     let mut seen = FxHashSet::default();
-    let mut convs = Vec::new();
+    let mut count = 0usize;
+    let mut had_error = false;
 
     for (rpath, url) in &urls {
-        if convs.len() >= spec.max_rows {
+        if count >= spec.max_rows {
             break;
         }
         match download_bytes(client, token, url) {
             Ok(data) => {
                 if let Err(e) =
-                    process_downloaded_file(rpath, data, spec, re, &mut seen, &mut convs, &mut writer)
+                    process_downloaded_file(rpath, data, spec, re, &mut seen, &mut count, &mut writer)
                 {
+                    had_error = true;
                     println!("  [WARN]  {:28} parse error on {rpath}: {e}", spec.name);
                 }
             }
             Err(e) => {
+                had_error = true;
                 println!("  [WARN]  {:28} download failed on {rpath}: {e}", spec.name);
                 if e.to_string().contains("HTTP 401") || e.to_string().contains("HTTP 403") {
                     break;
@@ -1685,27 +2083,45 @@ fn fetch_or_load_external_source(
         }
     }
 
-    let _ = writer.flush();
+    if let Err(e) = writer.flush() {
+        had_error = true;
+        println!("  [WARN]  {:28} flush failed: {e}", spec.name);
+    }
     drop(writer);
-    if !convs.is_empty() {
-        if let Err(e) = fs::rename(&tmp, &dst) {
-            // Fallback copy across filesystems (e.g., if Drive FUSE rejects rename)
-            let _ = fs::copy(&tmp, &dst);
-            let _ = fs::remove_file(&tmp);
-            let _ = e;
+
+    if count == 0 {
+        let _ = fs::remove_file(&local_tmp);
+        println!("  [EMPTY] {:28} 0 convs ({:.1}s)", spec.name, t0.elapsed().as_secs_f64());
+        return None;
+    }
+
+    // Only publish to persistent cache_dir if complete (zero errors or reached max_rows)
+    if !had_error || count >= spec.max_rows {
+        let cache_dst = cache_dir.join(spec.output_file);
+        let cache_tmp = cache_dir.join(format!("{}.tmp", spec.output_file));
+        if fs::copy(&local_tmp, &cache_tmp).is_ok() {
+            if fs::rename(&cache_tmp, &cache_dst).is_err() {
+                let _ = fs::copy(&cache_tmp, &cache_dst);
+                let _ = fs::remove_file(&cache_tmp);
+            }
         }
         println!(
             "  [DONE]  {:28} {:7} convs ({:.1}s, {} files)",
             spec.name,
-            convs.len(),
+            count,
             t0.elapsed().as_secs_f64(),
             urls.len()
         );
     } else {
-        let _ = fs::remove_file(&tmp);
-        println!("  [EMPTY] {:28} 0 convs ({:.1}s)", spec.name, t0.elapsed().as_secs_f64());
+        println!(
+            "  [PART]  {:28} {:7} convs ({:.1}s) — partial due to errors; skipped Drive cache",
+            spec.name,
+            count,
+            t0.elapsed().as_secs_f64()
+        );
     }
-    (spec.name.to_string(), spec.epochs, convs)
+    // Phase 2 reads directly from fast local SSD tmp file
+    Some((spec.name.to_string(), spec.epochs, local_tmp))
 }
 
 // =============================================================================
@@ -1954,30 +2370,66 @@ impl SftTokenizer {
 }
 
 // =============================================================================
-// Pattern C Binary Shard Writer (dtype_bytes = 4)
+// Pattern C Binary Shard Writer (dtype_bytes = 4) & Low-RAM Flat Token Arena
 // =============================================================================
 
-fn write_pretok_shard(
+struct TokenArena {
+    tokens: Vec<u32>,
+    docs: Vec<(usize, usize)>, // (start, len)
+    sup_tokens: Vec<u32>,
+}
+
+impl TokenArena {
+    fn new() -> Self {
+        Self {
+            tokens: Vec::new(),
+            docs: Vec::new(),
+            sup_tokens: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, doc: &[u32]) -> usize {
+        let start = self.tokens.len();
+        self.tokens.extend_from_slice(doc);
+        let sup = doc.iter().filter(|&&t| (t & SFT_UNSUP_BIT) == 0).count() as u32;
+        let id = self.docs.len();
+        self.docs.push((start, doc.len()));
+        self.sup_tokens.push(sup);
+        id
+    }
+
+    #[inline]
+    fn slice(&self, id: usize) -> &[u32] {
+        let (start, len) = self.docs[id];
+        &self.tokens[start..start + len]
+    }
+}
+
+fn write_pretok_shard_from_arena(
     out_dir: &Path,
     stem: &str,
-    docs: &[&Vec<u32>],
+    arena: &TokenArena,
+    doc_ids: &[usize],
     bos_token_id: u32,
     vocab_size: u32,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, u64)> {
     let bin_path = out_dir.join(format!("{stem}.tok.bin"));
     let idx_path = out_dir.join(format!("{stem}.tok.idx"));
 
     let mut bin_writer = BufWriter::with_capacity(4 * 1024 * 1024, File::create(&bin_path)?);
     bin_writer.write_all(&[0u8; HEADER_LEN])?;
 
-    let mut offsets: Vec<u64> = Vec::with_capacity(docs.len() + 1);
+    let mut offsets: Vec<u64> = Vec::with_capacity(doc_ids.len() + 1);
     offsets.push(0);
     let mut total_tokens = 0u64;
-    for doc in docs {
-        for &tok in *doc {
+    let mut total_sup = 0u64;
+    for &id in doc_ids {
+        let doc = arena.slice(id);
+        for &tok in doc {
             bin_writer.write_all(&tok.to_le_bytes())?;
         }
         total_tokens += doc.len() as u64;
+        total_sup += arena.sup_tokens[id] as u64;
         offsets.push(total_tokens);
     }
     bin_writer.flush()?;
@@ -1999,7 +2451,7 @@ fn write_pretok_shard(
     idx_hdr[0..8].copy_from_slice(TOK_IDX_MAGIC);
     idx_hdr[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
     idx_hdr[12..16].copy_from_slice(&1u32.to_le_bytes());
-    idx_hdr[16..24].copy_from_slice(&(docs.len() as u64).to_le_bytes());
+    idx_hdr[16..24].copy_from_slice(&(doc_ids.len() as u64).to_le_bytes());
     idx_hdr[24..32].copy_from_slice(&total_tokens.to_le_bytes());
     idx_writer.write_all(&idx_hdr)?;
     for off in &offsets {
@@ -2007,7 +2459,7 @@ fn write_pretok_shard(
     }
     idx_writer.flush()?;
 
-    Ok((docs.len() as u64, total_tokens))
+    Ok((doc_ids.len() as u64, total_tokens, total_sup))
 }
 
 // =============================================================================
@@ -2019,8 +2471,10 @@ fn main() -> Result<()> {
     let t_start = Instant::now();
     fs::create_dir_all(&args.cache_dir)?;
     fs::create_dir_all(&args.output_dir)?;
+    let tmp_dl_dir = args.output_dir.join("_tmp_dl");
+    fs::create_dir_all(&tmp_dl_dir)?;
 
-    let token = load_hf_token();
+    let token = load_hf_token(&args.repo_dir);
     println!(
         "[FAST_SFT] Starting parallel SFT prep | workers={} | max_seq_len={} | hf_token={}",
         args.workers,
@@ -2054,29 +2508,30 @@ fn main() -> Result<()> {
     let client = Client::builder()
         .timeout(Duration::from_secs(300))
         .connect_timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(16)
-        .user_agent("mesosfer-fast-sft-prepare/0.1")
+        .pool_max_idle_per_host(8)
+        .user_agent("mesosfer-fast-sft-prepare/0.2")
         .build()?;
 
     let re = Arc::new(ConvertersRegex::new());
     let repo_sft_dir = args.repo_dir.join("data").join("sft");
 
-    // 1. Parallel download/load of all external HF sources
+    // Phase 1: Parallel download/cache of external HF sources (returns file paths only; low RAM!)
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(args.workers.max(1))
         .build()?;
     let done_counter = AtomicUsize::new(0);
     let total_ext = selected_specs.len();
-    let external_results: Vec<(String, usize, Vec<Vec<Message>>)> = pool.install(|| {
+    let external_paths: Vec<(String, usize, PathBuf)> = pool.install(|| {
         selected_specs
             .par_iter()
-            .map(|spec| {
+            .filter_map(|spec| {
                 let res = fetch_or_load_external_source(
                     &client,
                     token.as_deref(),
                     spec,
                     &repo_sft_dir,
                     &args.cache_dir,
+                    &tmp_dl_dir,
                     &re,
                 );
                 let d = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2086,7 +2541,7 @@ fn main() -> Result<()> {
             .collect()
     });
 
-    // 2. Load local curated repo SFT JSONLs with exact epoch multipliers
+    // Build Phase 2 source list: (name, epochs, path, apply_char_cap)
     let mut local_specs: Vec<(&str, usize)> = vec![
         ("identity_conversations.jsonl", 2),
         ("identity_conversations_en.jsonl", 2),
@@ -2103,76 +2558,108 @@ fn main() -> Result<()> {
         ("real_agentic_tool_calling_sft.jsonl", 2),
         ("offensive_agentic_lab_sft.jsonl", 1),
     ];
-    if args.include_alpaca_id {
+    let has_ext_alpaca = selected_specs.iter().any(|s| s.name == "alpaca_indonesian");
+    if args.include_alpaca_id && !has_ext_alpaca {
         local_specs.push(("alpaca_indonesian_sft.jsonl", 1));
     }
 
-    let mut train_groups: Vec<(String, usize, Vec<Vec<Message>>)> = Vec::new();
+    let mut phase2_sources: Vec<(String, usize, PathBuf, bool)> = Vec::new();
     for (fname, epochs) in local_specs {
         let p = repo_sft_dir.join(fname);
         if p.is_file() {
-            if let Ok(convs) = load_jsonl_conversations(&p, &re) {
-                if !convs.is_empty() {
-                    println!("  [LOCAL] {:44} {:7} convs x{}", fname, convs.len(), epochs);
-                    train_groups.push((fname.to_string(), epochs, convs));
-                }
+            // Local curated repo files bypass the 28K char cap (exact token len <= max_seq_len + 1 applies)
+            phase2_sources.push((fname.to_string(), epochs, p, false));
+        }
+    }
+    for (name, epochs, path) in external_paths {
+        phase2_sources.push((name, epochs, path, true));
+    }
+
+    // Phase 2: Stream one source at a time -> multi-core Rayon BPE -> flat TokenArena (no epoch clones)
+    let t_tok = Instant::now();
+    let mut train_arena = TokenArena::new();
+    let mut train_order: Vec<usize> = Vec::new();
+    let mut total_dropped = 0usize;
+
+    for (name, epochs, path, apply_char_cap) in phase2_sources {
+        let convs = match load_jsonl_conversations(&path, &re, apply_char_cap) {
+            Ok(c) => c,
+            Err(e) => {
+                println!("  [WARN]  {:44} read failed: {e}", name);
+                continue;
+            }
+        };
+        if convs.is_empty() {
+            continue;
+        }
+        let raw_len = convs.len();
+        let encoded: Vec<Vec<u32>> = convs
+            .par_iter()
+            .filter_map(|m| tok.render_conversation_packed(m, args.max_seq_len))
+            .collect();
+        drop(convs);
+        total_dropped += raw_len.saturating_sub(encoded.len());
+        println!(
+            "  [TOK]   {:44} {:7}/{:<7} convs x{}",
+            name,
+            encoded.len(),
+            raw_len,
+            epochs
+        );
+        let base_id = train_arena.docs.len();
+        for doc in &encoded {
+            train_arena.push(doc);
+        }
+        let added = encoded.len();
+        drop(encoded);
+        train_order.reserve(added * epochs);
+        for _ in 0..epochs {
+            for id in base_id..base_id + added {
+                train_order.push(id);
             }
         }
     }
-    for (name, epochs, convs) in external_results {
-        if !convs.is_empty() {
-            train_groups.push((name, epochs, convs));
-        }
-    }
 
-    // 3. Load held-out validation conversations (never in train!)
-    let mut val_convs: Vec<Vec<Message>> = Vec::new();
+    // Load held-out validation conversations (never in train; no char cap, exact token check)
+    let mut val_arena = TokenArena::new();
+    let mut val_order: Vec<usize> = Vec::new();
     for vname in [
         "mesosfer_validation_conversations.jsonl",
         "mesosfer_validation_conversations_en.jsonl",
     ] {
         let p = repo_sft_dir.join(vname);
         if p.is_file() {
-            if let Ok(mut cs) = load_jsonl_conversations(&p, &re) {
-                println!("  [VAL]   {:44} {:7} convs", vname, cs.len());
-                val_convs.append(&mut cs);
+            if let Ok(cs) = load_jsonl_conversations(&p, &re, false) {
+                let raw_len = cs.len();
+                let encoded: Vec<Vec<u32>> = cs
+                    .par_iter()
+                    .filter_map(|m| tok.render_conversation_packed(m, args.max_seq_len))
+                    .collect();
+                println!("  [VAL]   {:44} {:7}/{:<7} convs", vname, encoded.len(), raw_len);
+                for doc in &encoded {
+                    let id = val_arena.push(doc);
+                    val_order.push(id);
+                }
             }
         }
     }
 
-    // 4. Multi-core Rayon BPE render_conversation + mask bit encoding
-    let t_tok = Instant::now();
-    let mut rendered_train: Vec<Vec<u32>> = Vec::new();
-    let mut total_dropped = 0usize;
-    for (name, epochs, convs) in train_groups {
-        let raw_len = convs.len();
-        let encoded: Vec<Vec<u32>> = convs
-            .par_iter()
-            .filter_map(|m| tok.render_conversation_packed(m, args.max_seq_len))
-            .collect();
-        total_dropped += raw_len.saturating_sub(encoded.len());
-        for _ in 0..epochs {
-            rendered_train.extend(encoded.iter().cloned());
-        }
-        let _ = name;
-    }
-
-    let mut rendered_val: Vec<Vec<u32>> = val_convs
-        .par_iter()
-        .filter_map(|m| tok.render_conversation_packed(m, args.max_seq_len))
-        .collect();
-
     // Deterministic shuffle of train mixture
     let mut rng = StdRng::seed_from_u64(42);
-    rendered_train.shuffle(&mut rng);
+    train_order.shuffle(&mut rng);
 
-    if rendered_val.is_empty() && rendered_train.len() > 20 {
-        let take = (rendered_train.len() / 100).clamp(16, 512);
-        rendered_val = rendered_train.split_off(rendered_train.len() - take);
-        println!("[FAST_SFT] No local val jsonl found; carved {} holdout convs", rendered_val.len());
+    if val_order.is_empty() && train_order.len() > 20 {
+        let take = (train_order.len() / 100).clamp(16, 512);
+        let carved = train_order.split_off(train_order.len() - take);
+        for id in carved {
+            let vid = val_arena.push(train_arena.slice(id));
+            val_order.push(vid);
+        }
+        println!("[FAST_SFT] No local val jsonl found; carved {} holdout convs", val_order.len());
     }
 
-    if rendered_train.is_empty() {
+    if train_order.is_empty() {
+        let _ = fs::remove_dir_all(&tmp_dl_dir);
         return Err(anyhow!("No valid SFT training conversations produced"));
     }
 
@@ -2186,43 +2673,46 @@ fn main() -> Result<()> {
         }
     }
 
-    // 5. Write strided train_sft_XX + val_sft_00 binary shards
-    let n_shards = args.train_shards.max(1).min(rendered_train.len());
+    // Write strided train_sft_XX + val_sft_00 binary shards
+    let n_shards = args.train_shards.max(1).min(train_order.len());
     let mut total_train_tokens = 0u64;
     let mut total_sup_tokens = 0u64;
     for s in 0..n_shards {
-        let slice_refs: Vec<&Vec<u32>> = rendered_train
+        let shard_ids: Vec<usize> = train_order
             .iter()
             .skip(s)
             .step_by(n_shards)
+            .copied()
             .collect();
-        for doc in &slice_refs {
-            total_sup_tokens += doc.iter().filter(|&&t| (t & SFT_UNSUP_BIT) == 0).count() as u64;
-        }
-        let (_, toks) = write_pretok_shard(
+        let (_, toks, sups) = write_pretok_shard_from_arena(
             &args.output_dir,
             &format!("train_sft_{s:02}"),
-            &slice_refs,
+            &train_arena,
+            &shard_ids,
             tok.bos,
             tok.vocab_size,
         )?;
         total_train_tokens += toks;
+        total_sup_tokens += sups;
     }
 
-    let val_refs: Vec<&Vec<u32>> = rendered_val.iter().collect();
-    let (val_docs, val_tokens) = write_pretok_shard(
+    let (val_docs, val_tokens, _) = write_pretok_shard_from_arena(
         &args.output_dir,
         "val_sft_00",
-        &val_refs,
+        &val_arena,
+        &val_order,
         tok.bos,
         tok.vocab_size,
     )?;
 
+    let _ = fs::remove_dir_all(&tmp_dl_dir);
+
     println!(
-        "[FAST_SFT] COMPLETE in {:.1}s (tokenize+write {:.1}s) | train={} convs ({} tok, {:.1}% supervised, {} shards) | val={} convs ({} tok) | dropped_overlen={}",
+        "[FAST_SFT] COMPLETE in {:.1}s (tokenize+write {:.1}s) | train={} convs ({} unique, {} tok, {:.1}% supervised, {} shards) | val={} convs ({} tok) | dropped_overlen={}",
         t_start.elapsed().as_secs_f64(),
         t_tok.elapsed().as_secs_f64(),
-        rendered_train.len(),
+        train_order.len(),
+        train_arena.docs.len(),
         total_train_tokens,
         100.0 * (total_sup_tokens as f64) / (total_train_tokens.max(1) as f64),
         n_shards,
@@ -2240,10 +2730,13 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::builder::{ListBuilder, StringBuilder, StructBuilder};
+    use arrow_array::builder::{
+        ListBuilder, MapBuilder, StringBuilder, StringDictionaryBuilder, StructBuilder,
+    };
     use arrow_array::RecordBatch;
     use arrow_schema::{DataType, Field, Fields, Schema};
     use parquet::arrow::ArrowWriter;
+    use serde_json::json;
 
     #[test]
     fn test_converters_and_think_normalization() {
@@ -2447,5 +2940,156 @@ mod tests {
             assert_eq!(x & SFT_UNSUP_BIT, 0, "Expected supervised answer/end token {x}");
         }
         assert_eq!(*packed.last().unwrap(), 260);
+    }
+
+    #[test]
+    fn test_audit_regressions_tool_order_validation_and_fallbacks() {
+        let re = ConvertersRegex::new();
+
+        // 1. Tool-call JSON MUST serialize {"name":...,"arguments":...} (never alphabetical {"arguments":...})
+        let row_fc = json!({
+            "query": "Scan port 80",
+            "answers": [{"name": "nmap", "arguments": {"port": 80}}]
+        });
+        let m_fc = convert_row(&row_fc, Fmt::FunctionCalling, &re).unwrap();
+        if let MsgContent::Parts(ps) = &m_fc[1].content {
+            assert!(
+                ps[0].text.starts_with(r#"{"name":"nmap","arguments":"#),
+                "Unexpected tool JSON key order: {}",
+                ps[0].text
+            );
+        } else {
+            panic!("Expected tool parts");
+        }
+
+        // 2. OpenAI tool_calls: empty string "" must be ignored cleanly, and real tool_calls keep key order
+        let row_oai_empty = json!({
+            "messages": [
+                {"role": "user", "content": "Say hello"},
+                {"role": "assistant", "content": "Hello!", "tool_calls": ""}
+            ]
+        });
+        let m_empty = convert_row(&row_oai_empty, Fmt::OpenAiToolCalls, &re).unwrap();
+        assert_eq!(m_empty[1].content, MsgContent::Text("Hello!".into()));
+
+        let row_oai_tc = json!({
+            "messages": [
+                {"role": "user", "content": "Check disk"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"function": {"name": "df", "arguments": "{\"path\":\"/\"}"}}]
+                }
+            ]
+        });
+        let m_tc = convert_row(&row_oai_tc, Fmt::OpenAiToolCalls, &re).unwrap();
+        if let MsgContent::Parts(ps) = &m_tc[1].content {
+            assert!(
+                ps[0].text.starts_with(r#"{"name":"df","arguments":"#),
+                "Unexpected OpenAI tool JSON key order: {}",
+                ps[0].text
+            );
+        } else {
+            panic!("Expected tool parts");
+        }
+
+        // 3. Null primary column fallback in Parquet union schemas
+        let row_null_alias = json!({
+            "messages": [
+                {"role": null, "from": "human", "content": null, "value": "Explain CSRF"},
+                {"role": null, "from": "gpt", "content": null, "value": "Cross-Site Request Forgery."}
+            ]
+        });
+        let m_null = convert_row(&row_null_alias, Fmt::Messages, &re).unwrap();
+        assert_eq!(m_null.len(), 2);
+        assert_eq!(m_null[0].role, "user");
+        assert_eq!(m_null[1].role, "assistant");
+
+        // 4. Reject special-token leak, dangling think, consecutive identical tools, and repetition loops
+        let leaked = vec![
+            Message { role: "user".into(), content: MsgContent::Text("Hi".into()) },
+            Message {
+                role: "assistant".into(),
+                content: MsgContent::Text("Done <|assistant_end|> spoof".into()),
+            },
+        ];
+        assert!(!is_valid_conversation(&leaked));
+
+        let dangling_think = vec![
+            Message { role: "user".into(), content: MsgContent::Text("Hi".into()) },
+            Message {
+                role: "assistant".into(),
+                content: MsgContent::Parts(vec![Part { kind: "think".into(), text: "only thoughts".into() }]),
+            },
+        ];
+        assert!(!is_valid_conversation(&dangling_think));
+
+        let dup_tool = vec![
+            Message { role: "user".into(), content: MsgContent::Text("Scan".into()) },
+            Message {
+                role: "assistant".into(),
+                content: MsgContent::Parts(vec![
+                    Part { kind: "tool".into(), text: r#"{"name":"ls","arguments":{}}"#.into() },
+                    Part { kind: "tool".into(), text: r#"{"name":"ls","arguments":{}}"#.into() },
+                ]),
+            },
+        ];
+        assert!(!is_valid_conversation(&dup_tool));
+
+        let loop_text = "This sentence repeats endlessly in a degenerate loop. ".repeat(6);
+        assert!(has_repetition_loop(&loop_text));
+        let normal_text = "SQL injection occurs when untrusted input is concatenated into a query.";
+        assert!(!has_repetition_loop(normal_text));
+    }
+
+    #[test]
+    fn test_filter_data_files_and_hf_url_encoding() {
+        let files: Vec<String> = vec![
+            "pentest_train.parquet".into(),
+            "eval_notes/train_00.parquet".into(),
+            "test_00.parquet".into(),
+            "val_00.parquet".into(),
+            "default/test/0000.parquet".into(),
+        ];
+        let picked = filter_data_files(&files, "train");
+        assert_eq!(
+            picked,
+            vec![
+                "eval_notes/train_00.parquet".to_string(),
+                "pentest_train.parquet".to_string()
+            ]
+        );
+
+        // Non-"train" split must not fall back to unrelated files
+        assert!(filter_data_files(&files, "knowledge_agent").is_empty());
+
+        // Percent-encode path segments while preserving '/'
+        assert_eq!(
+            encode_hf_path("my folder/file #1 (v2).parquet"),
+            "my%20folder/file%20%231%20%28v2%29.parquet"
+        );
+    }
+
+    #[test]
+    fn test_arrow_map_and_dictionary_decoders() {
+        // DictionaryArray<Int32Type>
+        let mut dict_builder = StringDictionaryBuilder::<Int32Type>::new();
+        dict_builder.append_value("assistant");
+        dict_builder.append_value("user");
+        let dict_arr = dict_builder.finish();
+        assert_eq!(arrow_value_at(&dict_arr, 0), Value::String("assistant".into()));
+        assert_eq!(arrow_value_at(&dict_arr, 1), Value::String("user".into()));
+
+        // MapArray<Utf8, Utf8>
+        let mut map_builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        map_builder.keys().append_value("role");
+        map_builder.values().append_value("user");
+        map_builder.keys().append_value("content");
+        map_builder.values().append_value("Hello");
+        map_builder.append(true).unwrap();
+        let map_arr = map_builder.finish();
+        let decoded = arrow_value_at(&map_arr, 0);
+        assert_eq!(decoded.get("role").and_then(|v| v.as_str()), Some("user"));
+        assert_eq!(decoded.get("content").and_then(|v| v.as_str()), Some("Hello"));
     }
 }

@@ -632,12 +632,8 @@ impl PretokDataLoader {
         } else {
             None
         };
-        // Avoid duplicating small validation sets inside doc_buffer before completing a pass.
-        let eff_buffer_size = if is_val {
-            buffer_size.min(total_docs as usize).max(1)
-        } else {
-            buffer_size
-        };
+        // Avoid preloading duplicate epochs into doc_buffer on small train or val shards.
+        let eff_buffer_size = buffer_size.min(total_docs as usize).max(1);
 
         Ok(Self {
             shards,
@@ -972,15 +968,64 @@ impl PretokDataLoader {
         Ok(micro_batches)
     }
 
+    /// Single-pass sequential SFT validation packing: visits every validation conversation
+    /// (`0..total_docs`) exactly once without best-fit reordering or short-doc starvation,
+    /// padding unused tails with `bos | SFT_UNSUP_BIT`. Returns `Ok(false)` once exhausted.
+    pub fn fill_next_batch_sft_val_i32(&mut self, out_buf: &mut [i32]) -> Result<bool, String> {
+        let row_capacity = self.t + 1;
+        let expected = self.b * row_capacity;
+        if out_buf.len() != expected {
+            return Err(format!("Output buffer mismatch: expected {expected}, got {}", out_buf.len()));
+        }
+        if self.doc_cursor >= self.total_docs {
+            return Ok(false);
+        }
+        let pad_tok = (self.bos_token_id_clean() | SFT_UNSUP_BIT) as i32;
+        out_buf.fill(pad_tok);
+        let mut any_placed = false;
+
+        for row_idx in 0..self.b {
+            let row_offset = row_idx * row_capacity;
+            let mut pos = 0usize;
+            while pos < row_capacity && self.doc_cursor < self.total_docs {
+                let mapped_id = match &self.perm {
+                    Some(p) => p.get(self.doc_cursor),
+                    None => self.doc_cursor,
+                };
+                let doc_ref = self.resolve_global_doc(mapped_id);
+                let doc_len = doc_ref.len as usize;
+                if doc_len > row_capacity {
+                    // Skip overlong conversation rather than cropping
+                    self.doc_cursor += 1;
+                    continue;
+                }
+                if pos + doc_len <= row_capacity {
+                    out_buf[row_offset + pos..row_offset + pos + doc_len].write_from_shard(
+                        &self.shards[doc_ref.shard_idx as usize],
+                        doc_ref.tok_offset,
+                        doc_len,
+                    );
+                    pos += doc_len;
+                    self.doc_cursor += 1;
+                    self.docs_emitted += 1;
+                    any_placed = true;
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(any_placed)
+    }
+
     pub fn fill_next_batch_i64(&mut self, out_buf: &mut [i64]) -> Result<(u64, u64), String> {
         let len = out_buf.len();
         self.fill_batch_generic(out_buf, len, false)
     }
 
-    /// Exports an exact binary snapshot of `(doc_cursor, epoch, next_seq_id, doc_buffer)` for bit-identical mid-epoch resume.
+    /// Exports an exact binary snapshot of `(doc_cursor, epoch, next_seq_id, doc_buffer, docs_emitted)` for bit-identical mid-epoch resume.
     pub fn export_state(&self) -> Vec<u8> {
         let count = self.doc_buffer.len();
-        let mut out = Vec::with_capacity(44 + count * 24);
+        let mut out = Vec::with_capacity(52 + count * 24);
         out.extend_from_slice(STATE_MAGIC);
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&self.doc_cursor.to_le_bytes());
@@ -993,10 +1038,11 @@ impl PretokDataLoader {
             out.extend_from_slice(&seq_id.to_le_bytes());
             out.extend_from_slice(&doc_ref.tok_offset.to_le_bytes());
         }
+        out.extend_from_slice(&self.docs_emitted.to_le_bytes());
         out
     }
 
-    /// Restores an exact snapshot produced by `export_state`.
+    /// Restores an exact snapshot produced by `export_state` (backward-compatible with legacy 44+24*N format).
     pub fn import_state(&mut self, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() < 44 || &bytes[0..8] != STATE_MAGIC {
             return Err("Invalid pretok state snapshot magic".to_string());
@@ -1009,10 +1055,11 @@ impl PretokDataLoader {
         self.epoch = read_u64_le(bytes, 20);
         self.next_seq_id = read_u64_le(bytes, 28);
         let count = read_u64_le(bytes, 36) as usize;
-        let expected_len = 44 + count * 24;
-        if bytes.len() != expected_len {
+        let legacy_len = 44 + count * 24;
+        let extended_len = legacy_len + 8;
+        if bytes.len() != legacy_len && bytes.len() != extended_len {
             return Err(format!(
-                "Corrupt state snapshot length: expected {expected_len}, got {}",
+                "Corrupt state snapshot length: expected {legacy_len} or {extended_len}, got {}",
                 bytes.len()
             ));
         }
@@ -1038,6 +1085,11 @@ impl PretokDataLoader {
                 },
             );
         }
+        self.docs_emitted = if bytes.len() == extended_len {
+            read_u64_le(bytes, pos)
+        } else {
+            0
+        };
         self.perm = if self.shuffle_seed >= 0 {
             Some(FeistelPerm::new(
                 self.total_docs,
@@ -1439,9 +1491,21 @@ mod tests {
         assert_eq!(actual_mb, exact_mb);
         assert!(saw_pad, "Expected at least one padded tail row");
 
-        // Also check validation buffer_size clamping on small val set
-        let val_loader = PretokDataLoader::new(&tmp, true, 2, 16, 0, 1, 0, 1, 4, 5000, -1).unwrap();
+        // Verify sequential single-pass SFT validation visits every doc exactly once without starvation
+        let mut val_loader = PretokDataLoader::new(&tmp, true, 2, 16, 0, 1, 0, 1, 4, 5000, -1).unwrap();
         assert_eq!(val_loader.buffer_size, 30);
+        let mut val_batches = 0usize;
+        while val_loader.fill_next_batch_sft_val_i32(&mut buf).unwrap() {
+            val_batches += 1;
+        }
+        assert!(val_batches > 0);
+        assert_eq!(val_loader.docs_emitted(), 30);
+
+        // Verify export_state / import_state preserves docs_emitted
+        let snap = loader.export_state();
+        let mut restored = PretokDataLoader::new(&tmp, false, 2, 16, 0, 1, 0, 1, 8, 12, 42).unwrap();
+        restored.import_state(&snap).unwrap();
+        assert_eq!(restored.docs_emitted(), loader.docs_emitted());
 
         let _ = fs::remove_dir_all(&tmp);
     }

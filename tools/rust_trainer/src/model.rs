@@ -780,8 +780,8 @@ impl GptModel {
         self.opt.load_weights(&dir.join("weights.bin"), stream);
         let opt_path = dir.join("optim.bin");
         if opt_path.is_file() {
-            self.opt.load_optim(&opt_path, stream);
-            println!("[INIT-FROM] Warm-started optimizer momentum buffers from {:?}", opt_path);
+            self.opt.load_optim_warmstart(&opt_path, stream);
+            println!("[INIT-FROM] Warm-started optimizer momentum buffers (sparse last_step synced) from {:?}", opt_path);
         } else {
             println!("[INIT-FROM] WARNING: {:?} not found; starting with fresh optimizer", opt_path);
         }
