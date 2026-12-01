@@ -32,6 +32,10 @@ pub const TOK_BIN_MAGIC: &[u8; 8] = b"NCTOKBIN";
 pub const TOK_IDX_MAGIC: &[u8; 8] = b"NCTOKIDX";
 pub const STATE_MAGIC: &[u8; 8] = b"NCPSTATE";
 pub const FORMAT_VERSION: u32 = 1;
+/// Bit 30 set on `u32` SFT tokens with `loss_mask == 0` (unsupervised prompt/BOS/tool_output/pad).
+pub const SFT_UNSUP_BIT: u32 = 0x4000_0000;
+/// Lower 30 bits holding the real vocabulary token ID (`0 .. vocab_size`).
+pub const SFT_TOK_MASK: u32 = 0x3FFF_FFFF;
 const HEADER_LEN: usize = 32;
 const NOTEBOOK_MARKER: &str = "\"output_type\"";
 const NOTEBOOK_BLOB_PATTERN: &str = r#""(image/\w+|application/pdf)": "[A-Za-z0-9+/=\\n]{200,}""#;
@@ -558,6 +562,7 @@ pub struct PretokDataLoader {
 
     epoch: u64,
     doc_cursor: u64,
+    docs_emitted: u64,
     perm: Option<FeistelPerm>,
     doc_buffer: BTreeMap<(usize, u64), DocRef>,
     next_seq_id: u64,
@@ -627,6 +632,12 @@ impl PretokDataLoader {
         } else {
             None
         };
+        // Avoid duplicating small validation sets inside doc_buffer before completing a pass.
+        let eff_buffer_size = if is_val {
+            buffer_size.min(total_docs as usize).max(1)
+        } else {
+            buffer_size
+        };
 
         Ok(Self {
             shards,
@@ -636,10 +647,11 @@ impl PretokDataLoader {
             ddp_rank,
             ddp_world_size,
             refill_batch_size,
-            buffer_size,
+            buffer_size: eff_buffer_size,
             shuffle_seed,
             epoch,
             doc_cursor: resume_doc_cursor,
+            docs_emitted: 0,
             perm,
             doc_buffer: BTreeMap::new(),
             next_seq_id: 0,
@@ -698,6 +710,21 @@ impl PretokDataLoader {
     /// Returns the BOS token ID stored in the first `.tok.bin` header.
     pub fn bos_token_id(&self) -> u32 {
         read_u32_le(&self.shards[0].bin_mmap, 16)
+    }
+
+    /// Returns the unmasked BOS token ID (`0 .. vocab_size`).
+    pub fn bos_token_id_clean(&self) -> u32 {
+        self.bos_token_id() & SFT_TOK_MASK
+    }
+
+    /// Returns total number of documents/conversations across selected shards.
+    pub fn total_docs(&self) -> u64 {
+        self.total_docs
+    }
+
+    /// Returns number of complete documents emitted so far (used for SFT epoch tracking).
+    pub fn docs_emitted(&self) -> u64 {
+        self.docs_emitted
     }
 
     /// Returns the vocabulary size stored in the first `.tok.bin` header.
@@ -800,6 +827,149 @@ impl PretokDataLoader {
     pub fn fill_next_batch_zero_drop_i32(&mut self, out_buf: &mut [i32]) -> Result<(u64, u64), String> {
         let len = out_buf.len();
         self.fill_batch_generic(out_buf, len, true)
+    }
+
+    /// SFT best-fit packing: packs complete conversations without ever cropping,
+    /// padding unused row tails with unsupervised BOS (`bos_id | SFT_UNSUP_BIT`).
+    pub fn fill_next_batch_sft_i32(&mut self, out_buf: &mut [i32]) -> Result<(u64, u64), String> {
+        let row_capacity = self.t + 1;
+        let expected = self.b * row_capacity;
+        if out_buf.len() != expected {
+            return Err(format!("Output buffer mismatch: expected {expected}, got {}", out_buf.len()));
+        }
+        let pad_tok = (self.bos_token_id_clean() | SFT_UNSUP_BIT) as i32;
+
+        for row_idx in 0..self.b {
+            let row_offset = row_idx * row_capacity;
+            let mut pos = 0usize;
+            let mut skipped_guard = 0u64;
+            while pos < row_capacity {
+                while self.doc_buffer.len() < self.buffer_size {
+                    self.refill_one_chunk();
+                }
+
+                let remaining = row_capacity - pos;
+                let best_key = self
+                    .doc_buffer
+                    .range(..=(remaining, u64::MAX))
+                    .next_back()
+                    .map(|(&(best_len, _), _)| {
+                        *self
+                            .doc_buffer
+                            .range((best_len, 0)..=(best_len, u64::MAX))
+                            .next()
+                            .expect("best_len exists")
+                            .0
+                    });
+
+                if let Some(key) = best_key {
+                    let doc_ref = self.doc_buffer.remove(&key).expect("key exists");
+                    let doc_len = doc_ref.len as usize;
+                    out_buf[row_offset + pos..row_offset + pos + doc_len].write_from_shard(
+                        &self.shards[doc_ref.shard_idx as usize],
+                        doc_ref.tok_offset,
+                        doc_len,
+                    );
+                    pos += doc_len;
+                    self.docs_emitted += 1;
+                } else if pos == 0 {
+                    // Safety guard: skip any conversation exceeding row_capacity rather than cropping.
+                    let _ = self.doc_buffer.pop_first();
+                    self.docs_emitted += 1;
+                    skipped_guard += 1;
+                    if skipped_guard > self.total_docs {
+                        return Err(format!(
+                            "All {} SFT conversations exceed row_capacity={row_capacity}",
+                            self.total_docs
+                        ));
+                    }
+                } else {
+                    out_buf[row_offset + pos..row_offset + row_capacity].fill(pad_tok);
+                    break;
+                }
+            }
+        }
+        Ok((self.doc_cursor, self.epoch))
+    }
+
+    /// Metadata-only simulation over `.tok.idx` document lengths returning the exact number of
+    /// SFT micro-batches required to emit `total_docs * target_epochs` conversations, then resets
+    /// the loader back to `(doc_cursor=0, epoch=1)`.
+    pub fn count_sft_micro_batches(&mut self, target_epochs: u64) -> Result<usize, String> {
+        let target_docs = self.total_docs.saturating_mul(target_epochs.max(1));
+        if target_docs == 0 {
+            return Ok(0);
+        }
+        let row_capacity = self.t + 1;
+        self.epoch = 1;
+        self.doc_cursor = 0;
+        self.docs_emitted = 0;
+        self.next_seq_id = 0;
+        self.pending_tail = None;
+        self.doc_buffer.clear();
+        self.perm = if self.shuffle_seed >= 0 {
+            Some(FeistelPerm::new(self.total_docs, self.shuffle_seed as u64, 1))
+        } else {
+            None
+        };
+
+        let mut micro_batches = 0usize;
+        while self.docs_emitted < target_docs {
+            for _row_idx in 0..self.b {
+                let mut pos = 0usize;
+                let mut skipped_guard = 0u64;
+                while pos < row_capacity {
+                    while self.doc_buffer.len() < self.buffer_size {
+                        self.refill_one_chunk();
+                    }
+                    let remaining = row_capacity - pos;
+                    let best_key = self
+                        .doc_buffer
+                        .range(..=(remaining, u64::MAX))
+                        .next_back()
+                        .map(|(&(best_len, _), _)| {
+                            *self
+                                .doc_buffer
+                                .range((best_len, 0)..=(best_len, u64::MAX))
+                                .next()
+                                .expect("best_len exists")
+                                .0
+                        });
+                    if let Some(key) = best_key {
+                        let doc_ref = self.doc_buffer.remove(&key).expect("key exists");
+                        pos += doc_ref.len as usize;
+                        self.docs_emitted += 1;
+                    } else if pos == 0 {
+                        let _ = self.doc_buffer.pop_first();
+                        self.docs_emitted += 1;
+                        skipped_guard += 1;
+                        if skipped_guard > self.total_docs {
+                            return Err(format!(
+                                "All {} SFT conversations exceed row_capacity={row_capacity}",
+                                self.total_docs
+                            ));
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            micro_batches += 1;
+        }
+
+        // Reset back to pristine epoch 1 start
+        self.epoch = 1;
+        self.doc_cursor = 0;
+        self.docs_emitted = 0;
+        self.next_seq_id = 0;
+        self.pending_tail = None;
+        self.doc_buffer.clear();
+        self.perm = if self.shuffle_seed >= 0 {
+            Some(FeistelPerm::new(self.total_docs, self.shuffle_seed as u64, 1))
+        } else {
+            None
+        };
+        Ok(micro_batches)
     }
 
     pub fn fill_next_batch_i64(&mut self, out_buf: &mut [i64]) -> Result<(u64, u64), String> {
@@ -1213,6 +1383,65 @@ mod tests {
         let mut actual = vec![0i32; 2 * 17];
         resumed.fill_next_batch_i32(&mut actual).unwrap();
         assert_eq!(actual, expected);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_sft_bestfit_pad_and_exact_count() {
+        let tmp = std::env::temp_dir().join("mesosfer_pretok_sft_unit_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let bos = 0u32;
+        let end_tok = 4u32;
+        // Build 30 conversations of length 6..14 (none > row_capacity=17), first 3 tokens unsup
+        let docs: Vec<Vec<u32>> = (0..30)
+            .map(|i| {
+                let len = 6 + (i % 9);
+                let mut v = Vec::with_capacity(len);
+                v.push(bos | SFT_UNSUP_BIT);
+                v.push(1 | SFT_UNSUP_BIT);
+                v.push(2 | SFT_UNSUP_BIT);
+                for k in 3..(len - 1) {
+                    v.push(100 + (i * 13 + k) as u32);
+                }
+                v.push(end_tok);
+                v
+            })
+            .collect();
+        write_synthetic_pretok_dir(&tmp, 4, &docs);
+
+        let mut loader = PretokDataLoader::new(&tmp, false, 2, 16, 0, 1, 0, 1, 8, 12, 42).unwrap();
+        let exact_mb = loader.count_sft_micro_batches(1).unwrap();
+        assert!(exact_mb > 0);
+
+        let mut buf = vec![0i32; 2 * 17];
+        let pad_tok = (bos | SFT_UNSUP_BIT) as i32;
+        let mut actual_mb = 0usize;
+        let mut saw_pad = false;
+        while loader.docs_emitted() < loader.total_docs() {
+            loader.fill_next_batch_sft_i32(&mut buf).unwrap();
+            actual_mb += 1;
+            for r in 0..2 {
+                let row = &buf[r * 17..(r + 1) * 17];
+                assert_eq!(row[0], pad_tok, "Every SFT row must start with unsupervised BOS");
+                if let Some(first_pad) = row.iter().rposition(|&x| x != pad_tok) {
+                    assert_eq!(
+                        row[first_pad], end_tok as i32,
+                        "Non-pad content must end with intact assistant_end (never cropped)"
+                    );
+                    if first_pad + 1 < 17 {
+                        saw_pad = true;
+                        assert!(row[first_pad + 1..].iter().all(|&x| x == pad_tok));
+                    }
+                }
+            }
+        }
+        assert_eq!(actual_mb, exact_mb);
+        assert!(saw_pad, "Expected at least one padded tail row");
+
+        // Also check validation buffer_size clamping on small val set
+        let val_loader = PretokDataLoader::new(&tmp, true, 2, 16, 0, 1, 0, 1, 4, 5000, -1).unwrap();
+        assert_eq!(val_loader.buffer_size, 30);
 
         let _ = fs::remove_dir_all(&tmp);
     }

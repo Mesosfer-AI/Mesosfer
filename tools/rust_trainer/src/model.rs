@@ -774,6 +774,22 @@ impl GptModel {
         stream.sync();
     }
 
+    /// Warm-start SFT from a pretrained checkpoint: loads `weights.bin` plus optimizer
+    /// momentum buffers (`optim.bin` if present) while keeping fresh SFT learning rates and step=0.
+    pub fn load_weights_and_optim_warmstart(&mut self, dir: &Path, stream: &CudaStream) {
+        self.opt.load_weights(&dir.join("weights.bin"), stream);
+        let opt_path = dir.join("optim.bin");
+        if opt_path.is_file() {
+            self.opt.load_optim(&opt_path, stream);
+            println!("[INIT-FROM] Warm-started optimizer momentum buffers from {:?}", opt_path);
+        } else {
+            println!("[INIT-FROM] WARNING: {:?} not found; starting with fresh optimizer", opt_path);
+        }
+        self.sync_scalars_to_host();
+        self.sync_fp8_weights(stream);
+        stream.sync();
+    }
+
     pub fn load_checkpoint_resume(&mut self, dir: &Path, stream: &CudaStream) -> (CkptMeta, Option<Vec<u8>>) {
         self.opt.load_weights(&dir.join("weights.bin"), stream);
         self.opt.load_optim(&dir.join("optim.bin"), stream);

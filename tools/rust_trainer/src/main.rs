@@ -2,7 +2,7 @@
 //! Zero Python, zero PyTorch: loads Pattern C `.tok.bin` shards directly via
 //! `mesosfer_fastdata` and trains Mesosfer GPT on NVIDIA GPU with custom kernels + cuBLAS.
 
-use mesosfer_fastdata::pretok::PretokDataLoader;
+use mesosfer_fastdata::pretok::{PretokDataLoader, SFT_TOK_MASK, SFT_UNSUP_BIT};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::raw::c_void;
@@ -46,6 +46,10 @@ struct Args {
     doc_mask: bool,
     zero_drop: bool,
     sparse_emb: bool,
+    sft_mode: bool,
+    sft_epochs: usize,
+    load_optim: bool,
+    init_lr_frac: f32,
     fa25: bool,
     fp8: bool,
     fp8_head: bool,
@@ -96,6 +100,10 @@ impl Default for Args {
             doc_mask: false,
             zero_drop: false,
             sparse_emb: false,
+            sft_mode: false,
+            sft_epochs: 1,
+            load_optim: false,
+            init_lr_frac: 1.0,
             fa25: true,
             fp8: false,
             fp8_head: true,
@@ -138,7 +146,8 @@ fn parse_args() -> Args {
                  --n-kv-head --ve-layers --window-pattern --max-seq-len --device-batch-size \
                  --total-batch-size --num-iterations --stop-after-step --warmup-steps --warmdown-ratio \
                  --final-lr-frac --eval-every --eval-tokens --eval-shuffle-seed --buffer-size --shuffle-seed \
-                 --doc-mask <0|1> --zero-drop <0|1> --sparse-emb <0|1> --fa25 <0|1> \
+                 --doc-mask <0|1> --zero-drop <0|1> --sparse-emb <0|1> --sft-mode <0|1> --sft-epochs <N> \
+                 --load-optim <0|1> --init-lr-frac <f> --fa25 <0|1> \
                  --fp8 <0|1> --fp8-head <0|1> --fp8-fast-accum <0|1> --grad-clip \
                  --weight-decay --embedding-lr --unembedding-lr --matrix-lr --scalar-lr \
                  --target-param-data-ratio --vocab-size --bos-id --init-seed \
@@ -182,6 +191,10 @@ fn parse_args() -> Args {
             "--doc-mask" => args.doc_mask = parse_bool_flag(&val),
             "--zero-drop" => args.zero_drop = parse_bool_flag(&val),
             "--sparse-emb" => args.sparse_emb = parse_bool_flag(&val),
+            "--sft-mode" => args.sft_mode = parse_bool_flag(&val),
+            "--sft-epochs" => args.sft_epochs = val.parse().unwrap(),
+            "--load-optim" => args.load_optim = parse_bool_flag(&val),
+            "--init-lr-frac" => args.init_lr_frac = val.parse().unwrap(),
             "--fa25" => args.fa25 = parse_bool_flag(&val),
             "--fp8" => args.fp8 = parse_bool_flag(&val),
             "--fp8-head" => args.fp8_head = parse_bool_flag(&val),
@@ -274,6 +287,7 @@ fn evaluate_bpb(
     buffer_size: usize,
     eval_shuffle_seed: i64,
     use_doc_mask: bool,
+    sft_mode: bool,
     bos_token_id: u32,
     cublas: &CublasHandle,
     stream: &CudaStream,
@@ -299,10 +313,17 @@ fn evaluate_bpb(
     let mut total_nats = 0.0f64;
     let mut total_bytes = 0i64;
     for _ in 0..eval_steps {
-        val_loader
-            .fill_next_batch_i32(&mut raw)
-            .expect("fill validation batch");
-        split_inputs_targets(&raw, b, t, &mut idx, &mut tgt);
+        if sft_mode {
+            val_loader
+                .fill_next_batch_sft_i32(&mut raw)
+                .expect("fill validation SFT batch");
+            split_inputs_targets_sft(&raw, b, t, &mut idx, &mut tgt);
+        } else {
+            val_loader
+                .fill_next_batch_i32(&mut raw)
+                .expect("fill validation batch");
+            split_inputs_targets(&raw, b, t, &mut idx, &mut tgt);
+        }
         let docs = maybe_build_doc_ids(use_doc_mask, &idx, b, t, bos_token_id);
         let (n, by) =
             model.eval_forward_bpb_batch(&idx, &tgt, tok_bytes_dev, docs.as_deref(), cublas, stream);
@@ -326,6 +347,29 @@ fn split_inputs_targets(raw: &[i32], b: usize, t: usize, idx: &mut [i32], tgt: &
     }
 }
 
+/// Splits packed SFT rows (`SFT_UNSUP_BIT` on `loss_mask == 0` tokens) into clean `idx`
+/// and masked `tgt` (`-1` wherever `src[ti + 1]` is unsupervised prompt/BOS/tool_output/pad).
+#[inline]
+fn split_inputs_targets_sft(raw: &[i32], b: usize, t: usize, idx: &mut [i32], tgt: &mut [i32]) {
+    let stride = t + 1;
+    let unsup = SFT_UNSUP_BIT as i32;
+    let mask = SFT_TOK_MASK as i32;
+    for bi in 0..b {
+        let src = &raw[bi * stride..(bi + 1) * stride];
+        let dst_i = &mut idx[bi * t..(bi + 1) * t];
+        let dst_t = &mut tgt[bi * t..(bi + 1) * t];
+        for ti in 0..t {
+            dst_i[ti] = src[ti] & mask;
+            let next_raw = src[ti + 1];
+            dst_t[ti] = if (next_raw & unsup) != 0 {
+                -1
+            } else {
+                next_raw & mask
+            };
+        }
+    }
+}
+
 struct EvalPoint {
     step: usize,
     val_bpb: f64,
@@ -341,14 +385,14 @@ struct StepLog {
 }
 
 fn main() {
-    let args = parse_args();
+    let mut args = parse_args();
     let stream = CudaStream::new(false);
     let cublas = CublasHandle::new(&stream);
     let cublas_lt = CublasLtHandle::new(args.fp8);
 
     // Resolve vocabulary size from Pattern C pretok metadata or explicit CLI flag
     let (vocab_real, bos_token_id) = if let Some(ref pdir) = args.pretok_dir {
-        let probe = PretokDataLoader::new(
+        let mut probe = PretokDataLoader::new(
             pdir,
             false,
             args.device_batch_size,
@@ -366,8 +410,24 @@ fn main() {
         let b = if args.bos_id != 0 {
             args.bos_id
         } else {
-            probe.bos_token_id()
+            probe.bos_token_id_clean()
         };
+        if args.sft_mode && args.num_iterations == 0 {
+            let tokens_per_micro = args.device_batch_size * args.max_seq_len;
+            assert_eq!(args.total_batch_size % tokens_per_micro, 0);
+            let grad_accum = args.total_batch_size / tokens_per_micro;
+            let micro_batches = probe
+                .count_sft_micro_batches(args.sft_epochs.max(1) as u64)
+                .expect("count_sft_micro_batches");
+            args.num_iterations = ((micro_batches + grad_accum - 1) / grad_accum).max(1);
+            println!(
+                "[SFT] Auto-computed exact {}-epoch horizon: {} convs -> {} micro-batches -> {} steps",
+                args.sft_epochs.max(1),
+                probe.total_docs(),
+                micro_batches,
+                args.num_iterations
+            );
+        }
         (v, b)
     } else {
         (
@@ -518,8 +578,15 @@ fn main() {
             start_step, end_step, min_val_bpb, res_dir
         );
     } else if let Some(ref init_dir) = args.init_from {
-        model.load_weights_only(init_dir, &stream);
-        println!("[INIT-FROM] Loaded weights from {:?} starting step=0", init_dir);
+        if args.load_optim {
+            model.load_weights_and_optim_warmstart(init_dir, &stream);
+        } else {
+            model.load_weights_only(init_dir, &stream);
+        }
+        println!(
+            "[INIT-FROM] Loaded weights (load_optim={}) from {:?} starting step=0 (sft_mode={} init_lr_frac={})",
+            args.load_optim, init_dir, args.sft_mode, args.init_lr_frac
+        );
     } else {
         model.init_weights(args.init_seed, &stream);
     }
@@ -536,6 +603,7 @@ fn main() {
     let shuf_seed = args.shuffle_seed;
     let zero_drop = args.zero_drop;
     let doc_mask = args.doc_mask;
+    let sft_mode = args.sft_mode;
     let has_ckpt = args.ckpt_dir.is_some();
     let save_every = args.save_every;
     let loader_handle = thread::spawn(move || {
@@ -558,7 +626,11 @@ fn main() {
         }
         let mut raw = vec![0i32; b_sz * (t_sz + 1)];
         for mb_idx in 0..total_micro_batches {
-            if zero_drop {
+            if sft_mode {
+                loader
+                    .fill_next_batch_sft_i32(&mut raw)
+                    .expect("fill_next_batch_sft_i32");
+            } else if zero_drop {
                 loader
                     .fill_next_batch_zero_drop_i32(&mut raw)
                     .expect("fill_next_batch_zero_drop_i32");
@@ -569,7 +641,11 @@ fn main() {
             }
             let mut idx = vec![0i32; b_sz * t_sz];
             let mut tgt = vec![0i32; b_sz * t_sz];
-            split_inputs_targets(&raw, b_sz, t_sz, &mut idx, &mut tgt);
+            if sft_mode {
+                split_inputs_targets_sft(&raw, b_sz, t_sz, &mut idx, &mut tgt);
+            } else {
+                split_inputs_targets(&raw, b_sz, t_sz, &mut idx, &mut tgt);
+            }
             let docs = maybe_build_doc_ids(doc_mask, &idx, b_sz, t_sz, bos_token_id);
             let state_snap = if has_ckpt && ((mb_idx + 1) % grad_accum_steps == 0) {
                 let done_step = start_step + (mb_idx / grad_accum_steps) + 1;
@@ -612,6 +688,7 @@ fn main() {
                 args.buffer_size,
                 args.eval_shuffle_seed,
                 args.doc_mask,
+                args.sft_mode,
                 bos_token_id,
                 &cublas,
                 &stream,
@@ -659,14 +736,20 @@ fn main() {
             step_loss += micro_loss / (grad_accum_steps as f32);
         }
 
-        let lrm = get_lr_multiplier(
-            step,
-            args.num_iterations,
-            args.warmup_steps,
-            args.warmdown_ratio,
-            args.final_lr_frac,
-        );
-        let muon_mom = get_muon_momentum(step, args.num_iterations, args.warmdown_ratio);
+        let lrm = args.init_lr_frac
+            * get_lr_multiplier(
+                step,
+                args.num_iterations,
+                args.warmup_steps,
+                args.warmdown_ratio,
+                args.final_lr_frac,
+            );
+        let muon_mom = if args.sft_mode {
+            let frac = ((step as f32) / 300.0).min(1.0);
+            (1.0 - frac) * 0.85 + frac * 0.95
+        } else {
+            get_muon_momentum(step, args.num_iterations, args.warmdown_ratio)
+        };
         let muon_wd = get_weight_decay(step, args.num_iterations, weight_decay_scaled);
 
         let (_gnorm, ok) = model.opt.clip_grads(args.grad_clip, &stream);
@@ -902,4 +985,40 @@ fn write_json_summary(
     }
     let mut f = File::create(path).expect("create json_out");
     f.write_all(s.as_bytes()).expect("write json_out");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_split_inputs_targets_sft_and_doc_mask() {
+        let bos = 10u32;
+        let u = SFT_UNSUP_BIT as i32;
+        // Row of T+1 = 9 tokens:
+        // Conv1: [bos(U), usr(U), asst_s(U), ans1(S), asst_end(S)]
+        // Conv2: [bos(U), usr2(U)] + Pad: [bos(U), bos(U)]
+        let raw = vec![
+            (bos as i32) | u,
+            101 | u,
+            102 | u,
+            201,
+            202,
+            (bos as i32) | u,
+            103 | u,
+            (bos as i32) | u,
+            (bos as i32) | u,
+        ];
+        let mut idx = vec![0i32; 8];
+        let mut tgt = vec![0i32; 8];
+        split_inputs_targets_sft(&raw, 1, 8, &mut idx, &mut tgt);
+
+        assert_eq!(idx, vec![10, 101, 102, 201, 202, 10, 103, 10]);
+        // Only positions predicting ans1(201) and asst_end(202) are supervised;
+        // predicting Conv2 BOS from Conv1 asst_end is masked to -1, and pad is -1!
+        assert_eq!(tgt, vec![-1, -1, 201, 202, -1, -1, -1, -1]);
+
+        let docs = maybe_build_doc_ids(true, &idx, 1, 8, bos).unwrap();
+        assert_eq!(docs, vec![0, 0, 0, 0, 0, 1, 1, 2]);
+    }
 }
