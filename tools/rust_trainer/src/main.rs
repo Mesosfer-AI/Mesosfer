@@ -16,7 +16,7 @@ mod model;
 mod optim;
 
 use cuda::{device_sync, mem_info_mib, CublasHandle, CublasLtHandle, CudaStream, DeviceBuf};
-use model::{build_doc_ids, CkptMeta, GptConfig, GptModel, OptimHyperparams, TrainRuntimeOpts};
+use model::{maybe_build_doc_ids, CkptMeta, GptConfig, GptModel, OptimHyperparams, TrainRuntimeOpts};
 
 const B_REF: f64 = 524_288.0; // 2^19 reference batch size
 const L4_PEAK_BF16_FLOPS: f64 = 121e12;
@@ -273,6 +273,8 @@ fn evaluate_bpb(
     t: usize,
     buffer_size: usize,
     eval_shuffle_seed: i64,
+    use_doc_mask: bool,
+    bos_token_id: u32,
     cublas: &CublasHandle,
     stream: &CudaStream,
 ) -> f64 {
@@ -301,7 +303,9 @@ fn evaluate_bpb(
             .fill_next_batch_i32(&mut raw)
             .expect("fill validation batch");
         split_inputs_targets(&raw, b, t, &mut idx, &mut tgt);
-        let (n, by) = model.eval_forward_bpb_batch(&idx, &tgt, tok_bytes_dev, None, cublas, stream);
+        let docs = maybe_build_doc_ids(use_doc_mask, &idx, b, t, bos_token_id);
+        let (n, by) =
+            model.eval_forward_bpb_batch(&idx, &tgt, tok_bytes_dev, docs.as_deref(), cublas, stream);
         total_nats += n;
         total_bytes += by;
     }
@@ -442,7 +446,7 @@ fn main() {
         let tb = tok_bytes_dev
             .as_ref()
             .expect("--tok-bytes-bin required for --eval-parity");
-        model.run_eval_bpb_parity(epath, tb, &cublas, &stream);
+        model.run_eval_bpb_parity(epath, tb, args.doc_mask, bos_token_id, &cublas, &stream);
         return;
     }
 
@@ -566,11 +570,7 @@ fn main() {
             let mut idx = vec![0i32; b_sz * t_sz];
             let mut tgt = vec![0i32; b_sz * t_sz];
             split_inputs_targets(&raw, b_sz, t_sz, &mut idx, &mut tgt);
-            let docs = if doc_mask {
-                Some(build_doc_ids(&idx, b_sz, t_sz, bos_token_id))
-            } else {
-                None
-            };
+            let docs = maybe_build_doc_ids(doc_mask, &idx, b_sz, t_sz, bos_token_id);
             let state_snap = if has_ckpt && ((mb_idx + 1) % grad_accum_steps == 0) {
                 let done_step = start_step + (mb_idx / grad_accum_steps) + 1;
                 if (save_every > 0 && done_step % save_every == 0) || done_step == end_step {
@@ -611,6 +611,8 @@ fn main() {
                 args.max_seq_len,
                 args.buffer_size,
                 args.eval_shuffle_seed,
+                args.doc_mask,
+                bos_token_id,
                 &cublas,
                 &stream,
             );

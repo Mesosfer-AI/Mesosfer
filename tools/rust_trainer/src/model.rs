@@ -1869,11 +1869,7 @@ impl GptModel {
         let bt = self.ws.b * self.ws.t;
         let idx_host = read_i32_vec(&mut r, bt);
         let tgt_host = read_i32_vec(&mut r, bt);
-        let doc_ids = if use_doc_mask {
-            Some(build_doc_ids(&idx_host, self.ws.b, self.ws.t, bos_token_id))
-        } else {
-            None
-        };
+        let doc_ids = maybe_build_doc_ids(use_doc_mask, &idx_host, self.ws.b, self.ws.t, bos_token_id);
 
         let grads_ref = self.read_param_snapshot(&mut r);
         let post_step_ref = self.read_param_snapshot(&mut r);
@@ -1946,6 +1942,8 @@ impl GptModel {
         &mut self,
         path: &Path,
         tok_bytes_dev: &DeviceBuf<i32>,
+        use_doc_mask: bool,
+        bos_token_id: u32,
         cublas: &CublasHandle,
         stream: &CudaStream,
     ) {
@@ -1971,15 +1969,23 @@ impl GptModel {
         for _ in 0..steps {
             let idx_h = read_i32_vec(&mut r, bt);
             let tgt_h = read_i32_vec(&mut r, bt);
-            let (n, b) = self.eval_forward_bpb_batch(&idx_h, &tgt_h, tok_bytes_dev, None, cublas, stream);
+            let doc_ids = maybe_build_doc_ids(use_doc_mask, &idx_h, self.ws.b, self.ws.t, bos_token_id);
+            let (n, b) = self.eval_forward_bpb_batch(
+                &idx_h,
+                &tgt_h,
+                tok_bytes_dev,
+                doc_ids.as_deref(),
+                cublas,
+                stream,
+            );
             total_nats += n;
             total_bytes += b;
         }
         let bpb_rust = total_nats / (std::f64::consts::LN_2 * (total_bytes as f64));
         let diff = (bpb_rust - bpb_ref).abs();
         println!(
-            "[EVAL PARITY] steps={} bytes={} bpb_ref={:.6} bpb_rust={:.6} |diff|={:.6e}",
-            steps, total_bytes, bpb_ref, bpb_rust, diff
+            "[EVAL PARITY] steps={} bytes={} doc_mask={} bpb_ref={:.6} bpb_rust={:.6} |diff|={:.6e}",
+            steps, total_bytes, use_doc_mask, bpb_ref, bpb_rust, diff
         );
         assert!(diff < 5e-3, "eval val_bpb diff exceeded 5e-3: {}", diff);
     }
@@ -2185,6 +2191,17 @@ pub fn build_doc_ids(inputs: &[i32], b: usize, t: usize, bos_id: u32) -> Vec<u16
         }
     }
     out
+}
+
+#[inline]
+pub fn maybe_build_doc_ids(
+    use_doc_mask: bool,
+    inputs: &[i32],
+    b: usize,
+    t: usize,
+    bos_id: u32,
+) -> Option<Vec<u16>> {
+    use_doc_mask.then(|| build_doc_ids(inputs, b, t, bos_id))
 }
 
 #[inline]
@@ -2525,6 +2542,21 @@ fn linear_bwd_helper(
             dw as *mut c_void,
             true,
             k_in,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::maybe_build_doc_ids;
+
+    #[test]
+    fn test_maybe_build_doc_ids() {
+        let inputs = [99, 10, 11, 99, 20, 99, 30, 31];
+        assert_eq!(maybe_build_doc_ids(false, &inputs, 2, 4, 99), None);
+        assert_eq!(
+            maybe_build_doc_ids(true, &inputs, 2, 4, 99),
+            Some(vec![0, 0, 0, 1, 0, 1, 1, 1])
         );
     }
 }
