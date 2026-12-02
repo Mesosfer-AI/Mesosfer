@@ -765,6 +765,33 @@ fn main() {
                 "Step {:05} | Validation bpb: {:.6} | min_val_bpb: {:.6}",
                 step, val_bpb, min_val_bpb
             );
+            if last_step && end_step > start_step {
+                if let Some(ref cdir) = args.ckpt_dir {
+                    let sdir = cdir.join(format!("step_{:06}", end_step));
+                    let meta_path = sdir.join("meta.txt");
+                    if meta_path.is_file() {
+                        let meta_txt = format!(
+                            "step={}\nmin_val_bpb={:.12}\ntotal_training_time={:.12}\nwall_train_s={:.12}\nsmooth_loss={:.12}\ndepth={}\nvocab_real={}\nn_embd={}\nmax_seq_len={}\n",
+                            end_step,
+                            min_val_bpb,
+                            total_training_time,
+                            wall_train_s,
+                            smooth_loss,
+                            cfg.n_layer,
+                            cfg.vocab_real,
+                            cfg.n_embd,
+                            cfg.sequence_len,
+                        );
+                        let tmp_meta = sdir.join("meta.txt.tmp");
+                        if std::fs::write(&tmp_meta, meta_txt).is_ok() {
+                            if std::fs::rename(&tmp_meta, &meta_path).is_err() {
+                                let _ = std::fs::copy(&tmp_meta, &meta_path);
+                                let _ = std::fs::remove_file(&tmp_meta);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if last_step {

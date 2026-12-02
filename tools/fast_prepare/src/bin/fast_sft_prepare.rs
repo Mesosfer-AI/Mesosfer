@@ -65,10 +65,17 @@ const FORBIDDEN_SPECIAL_TOKENS: &[&str] = &[
     "<|output_end|>",
     "<|tool_start|>",
     "<|tool_end|>",
+    "<|python_start|>",
+    "<|python_end|>",
+    "<|calc_start|>",
+    "<|calc_end|>",
     "<|im_start|>",
     "<|im_end|>",
     "<|eot_id|>",
     "<|endoftext|>",
+    "<|begin_of_text|>",
+    "<|end_of_text|>",
+    "<|end_of_msg|>",
 ];
 
 #[derive(Serialize)]
@@ -78,9 +85,10 @@ struct ToolCallPayload<'a> {
 }
 
 const DEFAULT_SOURCES: &str = concat!(
-    "primus_instruct,primus_reasoning,aquilax_security_reasoning,vyber_cybersec,",
-    "cybernative_vuln_dpo,tiamz_cybersec,trendyol_cyber_sft,hermes_func_calling,",
-    "kimi_k3_traces,code_feedback"
+    "primus_instruct,primus_reasoning,aquilax_security_reasoning,",
+    "trendyol_cyber_sft,fenrir_v2,cybernative_vuln_dpo,",
+    "alpaca_gpt4_indonesian,code_feedback,qyrou_reasoning,",
+    "hermes_func_calling,hermes_glaive_func_calling,nemotron_agentic_tool_calling"
 );
 
 #[derive(Parser, Debug)]
@@ -106,8 +114,8 @@ struct Args {
     #[arg(long, default_value = DEFAULT_SOURCES)]
     sources: String,
 
-    /// Include 1 epoch of local alpaca_indonesian_sft.jsonl (already in repo)
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    /// Include 1 epoch of local legacy alpaca_indonesian_sft.jsonl (disabled by default in Clean SFT v2)
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     include_alpaca_id: bool,
 
     /// Max sequence length for SFT conversations (filters len <= max_seq_len + 1)
@@ -164,7 +172,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::Messages,
             output_file: "primus_instruct.jsonl",
-            max_rows: 100_000,
+            max_rows: 40_000,
             gated: true,
             epochs: 1,
         },
@@ -177,7 +185,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::Messages,
             output_file: "primus_reasoning.jsonl",
-            max_rows: 50_000,
+            max_rows: 20_000,
             gated: true,
             epochs: 1,
         },
@@ -192,7 +200,7 @@ fn source_registry() -> Vec<SourceSpec> {
             output_file: "aquilax_security_reasoning_sft.jsonl",
             max_rows: 18_282,
             gated: true,
-            epochs: 2,
+            epochs: 1,
         },
         SourceSpec {
             name: "vyber_cybersec",
@@ -222,7 +230,7 @@ fn source_registry() -> Vec<SourceSpec> {
             output_file: "cybernative_vuln_dpo_sft.jsonl",
             max_rows: 10_000,
             gated: false,
-            epochs: 2,
+            epochs: 3,
         },
         SourceSpec {
             name: "tiamz_cybersec",
@@ -246,7 +254,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::SystemUserAssistant,
             output_file: "trendyol_cyber_sft.jsonl",
-            max_rows: 53_000,
+            max_rows: 30_000,
             gated: false,
             epochs: 1,
         },
@@ -259,9 +267,9 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::ShareGptToolCalls,
             output_file: "hermes_func_calling_sft.jsonl",
-            max_rows: 20_000,
+            max_rows: 15_000,
             gated: false,
-            epochs: 3,
+            epochs: 2,
         },
         SourceSpec {
             name: "hermes_glaive_func_calling",
@@ -272,7 +280,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::ShareGptToolCalls,
             output_file: "hermes_glaive_func_calling_sft.jsonl",
-            max_rows: 20_000,
+            max_rows: 10_000,
             gated: false,
             epochs: 1,
         },
@@ -298,7 +306,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::Messages,
             output_file: "code_feedback_sft.jsonl",
-            max_rows: 50_000,
+            max_rows: 25_000,
             gated: false,
             epochs: 1,
         },
@@ -348,9 +356,9 @@ fn source_registry() -> Vec<SourceSpec> {
             revision: None,
             split: "train",
             data_files: &[],
-            fmt: Fmt::Messages,
+            fmt: Fmt::Auto,
             output_file: "alpaca_gpt4_indonesian_sft.jsonl",
-            max_rows: 52_000,
+            max_rows: 25_000,
             gated: false,
             epochs: 1,
         },
@@ -402,7 +410,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::Auto,
             output_file: "fenrir_v2_sft.jsonl",
-            max_rows: 99_000,
+            max_rows: 20_000,
             gated: false,
             epochs: 1,
         },
@@ -454,7 +462,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::ReasoningTrace,
             output_file: "qyrou_reasoning_sft.jsonl",
-            max_rows: 50_000,
+            max_rows: 12_000,
             gated: false,
             epochs: 1,
         },
@@ -467,7 +475,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::OpenAiToolCalls,
             output_file: "nemotron_agentic_tool_calling_sft.jsonl",
-            max_rows: 50_000,
+            max_rows: 15_000,
             gated: false,
             epochs: 1,
         },
@@ -705,11 +713,9 @@ fn is_valid_conversation(msgs: &[Message]) -> bool {
                                 return false;
                             }
                             prev_tool = Some(t);
-                        } else {
+                        } else if p.kind == "text" {
                             prev_tool = None;
                         }
-                    } else {
-                        prev_tool = None;
                     }
                 }
                 if !has_supervised || !matches!(ps.last().unwrap().kind.as_str(), "text" | "tool") {
@@ -719,6 +725,148 @@ fn is_valid_conversation(msgs: &[Message]) -> bool {
         }
     }
     true
+}
+
+const AGENTIC_CONTAMINATION_PATTERNS: &[&str] = &[
+    // Internal Mesosfer repo / harness / host path leaks
+    "mesosfer/",
+    "Mesosfer-harness",
+    "Mesosfer-Vault",
+    "Mesosfer-AI",
+    "scripts/chat/",
+    "scripts/base/",
+    "scripts/data/",
+    "tools/fast_prepare",
+    "tools/rust_trainer",
+    ".agents/",
+    ".gemini/",
+    "Users\\Lenovo",
+    "Users/Lenovo",
+    "Obsidian Vault",
+    "chat_history_distilled_sft",
+    // Windows PowerShell cmdlets & Windows paths incompatible with Linux /bin/sh
+    "Get-Content",
+    "Get-ChildItem",
+    "Set-Location",
+    "Test-Path",
+    "Remove-Item",
+    "Select-String",
+    "Write-Host",
+    "New-Item",
+    "Copy-Item",
+    "Move-Item",
+    "Invoke-WebRequest",
+    "Invoke-RestMethod",
+    "Start-Process",
+    "Stop-Process",
+    "Out-File",
+    "ForEach-Object",
+    "Where-Object",
+    "$env:",
+    "C:\\",
+    "c:\\",
+];
+
+fn has_agentic_transcript_contamination(msgs: &[Message]) -> bool {
+    for m in msgs {
+        match &m.content {
+            MsgContent::Text(s) => {
+                if AGENTIC_CONTAMINATION_PATTERNS.iter().any(|p| s.contains(p)) {
+                    return true;
+                }
+            }
+            MsgContent::Parts(ps) => {
+                for part in ps {
+                    if AGENTIC_CONTAMINATION_PATTERNS.iter().any(|p| part.text.contains(p)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn ends_cleanly_str(s: &str) -> bool {
+    s.trim_end()
+        .chars()
+        .last()
+        .map(|c| matches!(c, '.' | '!' | '?' | '`' | ')' | ']' | '}' | '"' | '\'' | '*' | ':' | '|' | '>'))
+        .unwrap_or(false)
+}
+
+fn has_clean_ending(msgs: &[Message]) -> bool {
+    for m in msgs {
+        if m.role != "assistant" {
+            continue;
+        }
+        match &m.content {
+            MsgContent::Text(s) => {
+                if !ends_cleanly_str(s) {
+                    return false;
+                }
+            }
+            MsgContent::Parts(ps) => {
+                if let Some(last) = ps.last() {
+                    if last.kind == "text" && !ends_cleanly_str(&last.text) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn ensure_tool_schema_in_prompt(msgs: &mut [Message]) {
+    let mut tool_names: Vec<String> = Vec::new();
+    for m in msgs.iter() {
+        if m.role != "assistant" {
+            continue;
+        }
+        if let MsgContent::Parts(ps) = &m.content {
+            for p in ps {
+                if p.kind == "tool" {
+                    if let Ok(v) = serde_json::from_str::<Value>(&p.text) {
+                        if let Some(name) = v.get("name").and_then(|x| x.as_str()).map(str::trim) {
+                            if !name.is_empty() && !tool_names.iter().any(|n| n == name) {
+                                tool_names.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if tool_names.is_empty() {
+        return;
+    }
+
+    let check_len = if msgs.first().map(|m| m.role == "system").unwrap_or(false) {
+        msgs.len().min(2)
+    } else {
+        msgs.len().min(1)
+    };
+    let already_declared = msgs[..check_len].iter().any(|m| match &m.content {
+        MsgContent::Text(s) => s.contains("Available tools:"),
+        MsgContent::Parts(ps) => ps.iter().any(|p| p.text.contains("Available tools:")),
+    });
+    if already_declared {
+        return;
+    }
+
+    if let Some(first_user) = msgs.iter_mut().find(|m| m.role == "user") {
+        if let MsgContent::Text(s) = &mut first_user.content {
+            s.push_str("\n\nAvailable tools:\n");
+            for (idx, name) in tool_names.iter().enumerate() {
+                if idx > 0 {
+                    s.push('\n');
+                }
+                s.push_str("- ");
+                s.push_str(name);
+            }
+        }
+    }
 }
 
 fn sanitize_and_validate(
@@ -735,6 +883,7 @@ fn sanitize_and_validate(
     if !is_valid_conversation(&msgs) {
         return None;
     }
+    ensure_tool_schema_in_prompt(&mut msgs);
     if apply_char_cap && conversation_char_len(&msgs) > MAX_SFT_CONV_CHARS {
         return None;
     }
@@ -1974,18 +2123,31 @@ fn load_jsonl_conversations(
     path: &Path,
     re: &ConvertersRegex,
     apply_char_cap: bool,
+    require_clean_ending: bool,
+    filter_agentic_contamination: bool,
+    max_rows: Option<usize>,
 ) -> Result<Vec<Vec<Message>>> {
     let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let br = BufReader::with_capacity(512 * 1024, f);
+    let cap = max_rows.unwrap_or(usize::MAX);
     let mut out = Vec::new();
     for line_res in br.lines() {
+        if out.len() >= cap {
+            break;
+        }
         let Ok(line) = line_res else { continue };
         let s = line.trim();
         if s.is_empty() {
             continue;
         }
         if let Ok(msgs) = serde_json::from_str::<Vec<Message>>(s) {
+            if filter_agentic_contamination && has_agentic_transcript_contamination(&msgs) {
+                continue;
+            }
             if let Some(valid) = sanitize_and_validate(msgs, re, apply_char_cap) {
+                if require_clean_ending && !has_clean_ending(&valid) {
+                    continue;
+                }
                 out.push(valid);
             }
         }
@@ -2021,7 +2183,7 @@ fn fetch_or_load_external_source(
     cache_dir: &Path,
     tmp_dir: &Path,
     re: &ConvertersRegex,
-) -> Option<(String, usize, PathBuf)> {
+) -> Option<(String, usize, usize, PathBuf)> {
     let t0 = Instant::now();
     // 1. Check cache_dir or repo/data/sft first (streaming check, zero RAM retention)
     for cand in [cache_dir.join(spec.output_file), repo_sft_dir.join(spec.output_file)] {
@@ -2032,7 +2194,7 @@ fn fetch_or_load_external_source(
                 t0.elapsed().as_secs_f64(),
                 cand.display()
             );
-            return Some((spec.name.to_string(), spec.epochs, cand));
+            return Some((spec.name.to_string(), spec.epochs, spec.max_rows, cand));
         }
     }
 
@@ -2121,7 +2283,7 @@ fn fetch_or_load_external_source(
         );
     }
     // Phase 2 reads directly from fast local SSD tmp file
-    Some((spec.name.to_string(), spec.epochs, local_tmp))
+    Some((spec.name.to_string(), spec.epochs, spec.max_rows, local_tmp))
 }
 
 // =============================================================================
@@ -2521,7 +2683,7 @@ fn main() -> Result<()> {
         .build()?;
     let done_counter = AtomicUsize::new(0);
     let total_ext = selected_specs.len();
-    let external_paths: Vec<(String, usize, PathBuf)> = pool.install(|| {
+    let external_paths: Vec<(String, usize, usize, PathBuf)> = pool.install(|| {
         selected_specs
             .par_iter()
             .filter_map(|spec| {
@@ -2541,38 +2703,48 @@ fn main() -> Result<()> {
             .collect()
     });
 
-    // Build Phase 2 source list: (name, epochs, path, apply_char_cap)
-    let mut local_specs: Vec<(&str, usize)> = vec![
-        ("identity_conversations.jsonl", 2),
-        ("identity_conversations_en.jsonl", 2),
-        ("rules.jsonl", 4),
-        ("instruction_following_conversations_en.jsonl", 4),
-        ("cyber_defensive_conversations.jsonl", 1),
-        ("cyber_defensive_conversations_en.jsonl", 1),
-        ("cloud_security_sft.jsonl", 2),
-        ("cloud_security_sft_en.jsonl", 2),
-        ("tool_oriented_cyber_sft.jsonl", 1),
-        ("tool_calling_conversations_en.jsonl", 4),
-        ("gemini_teacher_conversations.jsonl", 4),
-        ("agentic_coding_sft.jsonl", 2),
-        ("real_agentic_tool_calling_sft.jsonl", 2),
-        ("offensive_agentic_lab_sft.jsonl", 1),
+    // Build Phase 2 source list:
+    // (name, epochs, path, apply_char_cap, require_clean_ending, filter_agentic, max_rows)
+    let mut local_specs: Vec<(&str, usize, bool, bool)> = vec![
+        ("identity_conversations.jsonl", 16, false, false),
+        ("identity_conversations_en.jsonl", 16, false, false),
+        ("rules.jsonl", 2, false, false),
+        ("cyber_defensive_conversations.jsonl", 6, false, false),
+        ("cyber_defensive_conversations_en.jsonl", 6, false, false),
+        ("cloud_security_sft.jsonl", 8, false, false),
+        ("cloud_security_sft_en.jsonl", 8, false, false),
+        ("tool_oriented_cyber_sft.jsonl", 8, false, false),
+        ("gemini_teacher_conversations.jsonl", 4, true, false),
+        ("instruction_following_conversations_en.jsonl", 4, false, false),
+        ("tool_calling_conversations_en.jsonl", 6, false, false),
+        ("real_agentic_tool_calling_sft.jsonl", 6, false, false),
+        ("agentic_coding_sft.jsonl", 1, false, true),
+        ("offensive_agentic_lab_sft.jsonl", 1, false, false),
     ];
     let has_ext_alpaca = selected_specs.iter().any(|s| s.name == "alpaca_indonesian");
     if args.include_alpaca_id && !has_ext_alpaca {
-        local_specs.push(("alpaca_indonesian_sft.jsonl", 1));
+        local_specs.push(("alpaca_indonesian_sft.jsonl", 1, false, false));
     }
 
-    let mut phase2_sources: Vec<(String, usize, PathBuf, bool)> = Vec::new();
-    for (fname, epochs) in local_specs {
+    let mut phase2_sources: Vec<(String, usize, PathBuf, bool, bool, bool, Option<usize>)> =
+        Vec::new();
+    for (fname, epochs, require_clean_ending, filter_agentic) in local_specs {
         let p = repo_sft_dir.join(fname);
         if p.is_file() {
             // Local curated repo files bypass the 28K char cap (exact token len <= max_seq_len + 1 applies)
-            phase2_sources.push((fname.to_string(), epochs, p, false));
+            phase2_sources.push((
+                fname.to_string(),
+                epochs,
+                p,
+                false,
+                require_clean_ending,
+                filter_agentic,
+                None,
+            ));
         }
     }
-    for (name, epochs, path) in external_paths {
-        phase2_sources.push((name, epochs, path, true));
+    for (name, epochs, max_rows, path) in external_paths {
+        phase2_sources.push((name, epochs, path, true, false, false, Some(max_rows)));
     }
 
     // Phase 2: Stream one source at a time -> multi-core Rayon BPE -> flat TokenArena (no epoch clones)
@@ -2581,8 +2753,17 @@ fn main() -> Result<()> {
     let mut train_order: Vec<usize> = Vec::new();
     let mut total_dropped = 0usize;
 
-    for (name, epochs, path, apply_char_cap) in phase2_sources {
-        let convs = match load_jsonl_conversations(&path, &re, apply_char_cap) {
+    for (name, epochs, path, apply_char_cap, require_clean_ending, filter_agentic, max_rows) in
+        phase2_sources
+    {
+        let convs = match load_jsonl_conversations(
+            &path,
+            &re,
+            apply_char_cap,
+            require_clean_ending,
+            filter_agentic,
+            max_rows,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 println!("  [WARN]  {:44} read failed: {e}", name);
@@ -2629,7 +2810,7 @@ fn main() -> Result<()> {
     ] {
         let p = repo_sft_dir.join(vname);
         if p.is_file() {
-            if let Ok(cs) = load_jsonl_conversations(&p, &re, false) {
+            if let Ok(cs) = load_jsonl_conversations(&p, &re, false, false, false, None) {
                 let raw_len = cs.len();
                 let encoded: Vec<Vec<u32>> = cs
                     .par_iter()
@@ -3091,5 +3272,128 @@ mod tests {
         let decoded = arrow_value_at(&map_arr, 0);
         assert_eq!(decoded.get("role").and_then(|v| v.as_str()), Some("user"));
         assert_eq!(decoded.get("content").and_then(|v| v.as_str()), Some("Hello"));
+    }
+
+    #[test]
+    fn test_clean_sft_v2_hygiene_and_tool_prompt_injection() {
+        let re = ConvertersRegex::new();
+
+        // 1. Auto-inject Available tools: header on first user turn when missing, preserving order
+        let raw_tool_conv = vec![
+            Message { role: "user".into(), content: MsgContent::Text("Check service ports".into()) },
+            Message {
+                role: "assistant".into(),
+                content: MsgContent::Parts(vec![
+                    Part { kind: "tool".into(), text: r#"{"name":"terminal","arguments":{"command":"ss -tlnp"}}"#.into() },
+                    Part { kind: "tool_output".into(), text: "8080".into() },
+                    Part { kind: "tool".into(), text: r#"{"name":"http_probe","arguments":{"url":"http://127.0.0.1:8080"}}"#.into() },
+                    Part { kind: "tool_output".into(), text: "200 OK".into() },
+                    Part { kind: "text".into(), text: "Port 8080 is listening and returns HTTP 200.".into() },
+                ]),
+            },
+        ];
+        let injected = sanitize_and_validate(raw_tool_conv, &re, false).unwrap();
+        assert_eq!(
+            injected[0].content,
+            MsgContent::Text("Check service ports\n\nAvailable tools:\n- terminal\n- http_probe".into())
+        );
+
+        // Must NOT duplicate Available tools: if already declared in system or user message
+        let already_declared = vec![
+            Message { role: "system".into(), content: MsgContent::Text("Available tools:\n- nmap_scan".into()) },
+            Message { role: "user".into(), content: MsgContent::Text("Scan 10.0.0.5".into()) },
+            Message {
+                role: "assistant".into(),
+                content: MsgContent::Parts(vec![
+                    Part { kind: "tool".into(), text: r#"{"name":"nmap_scan","arguments":{"target":"10.0.0.5"}}"#.into() },
+                ]),
+            },
+        ];
+        let kept = sanitize_and_validate(already_declared, &re, false).unwrap();
+        assert_eq!(kept[1].content, MsgContent::Text("Scan 10.0.0.5".into()));
+
+        // Empty user prompt must still be rejected even when assistant uses tools
+        let empty_user = vec![
+            Message { role: "user".into(), content: MsgContent::Text("   ".into()) },
+            Message {
+                role: "assistant".into(),
+                content: MsgContent::Parts(vec![
+                    Part { kind: "tool".into(), text: r#"{"name":"terminal","arguments":{"command":"ls"}}"#.into() },
+                ]),
+            },
+        ];
+        assert!(sanitize_and_validate(empty_user, &re, false).is_none());
+
+        // 2. Reject duplicate tool retry loop across tool_output + think, allow after intermediate text
+        let dup_retry = vec![
+            Message { role: "user".into(), content: MsgContent::Text("List files".into()) },
+            Message {
+                role: "assistant".into(),
+                content: MsgContent::Parts(vec![
+                    Part { kind: "tool".into(), text: r#"{"name":"terminal","arguments":{"command":"ls"}}"#.into() },
+                    Part { kind: "tool_output".into(), text: "Error".into() },
+                    Part { kind: "think".into(), text: "Let me try again.".into() },
+                    Part { kind: "tool".into(), text: r#"{"name":"terminal","arguments":{"command":"ls"}}"#.into() },
+                ]),
+            },
+        ];
+        assert!(!is_valid_conversation(&dup_retry));
+
+        let reset_by_text = vec![
+            Message { role: "user".into(), content: MsgContent::Text("List files".into()) },
+            Message {
+                role: "assistant".into(),
+                content: MsgContent::Parts(vec![
+                    Part { kind: "tool".into(), text: r#"{"name":"terminal","arguments":{"command":"ls"}}"#.into() },
+                    Part { kind: "tool_output".into(), text: "ok".into() },
+                    Part { kind: "text".into(), text: "Checking again after update.".into() },
+                    Part { kind: "tool".into(), text: r#"{"name":"terminal","arguments":{"command":"ls"}}"#.into() },
+                ]),
+            },
+        ];
+        assert!(is_valid_conversation(&reset_by_text));
+
+        // 3. Clean ending filter for truncated gemini_teacher rows
+        let truncated = vec![
+            Message { role: "user".into(), content: MsgContent::Text("Jelaskan XSS".into()) },
+            Message { role: "assistant".into(), content: MsgContent::Text("XSS terjadi ketika aplikasi web meneri".into()) },
+        ];
+        assert!(!has_clean_ending(&truncated));
+        let complete = vec![
+            Message { role: "user".into(), content: MsgContent::Text("Jelaskan XSS".into()) },
+            Message { role: "assistant".into(), content: MsgContent::Text("Gunakan CSP dan output encoding.".into()) },
+        ];
+        assert!(has_clean_ending(&complete));
+
+        // 4. Agentic transcript contamination filter (PowerShell + internal repo paths)
+        let ps_conv = vec![
+            Message { role: "user".into(), content: MsgContent::Text("Cek file".into()) },
+            Message {
+                role: "assistant".into(),
+                content: MsgContent::Parts(vec![
+                    Part { kind: "tool".into(), text: r#"{"name":"terminal","arguments":{"command":"Get-Content foo.txt"}}"#.into() },
+                ]),
+            },
+        ];
+        assert!(has_agentic_transcript_contamination(&ps_conv));
+
+        let internal_leak = vec![
+            Message { role: "user".into(), content: MsgContent::Text("Cek bug".into()) },
+            Message { role: "assistant".into(), content: MsgContent::Text("Buka mesosfer/model/gpt.py dan .agents/skills/foo.".into()) },
+        ];
+        assert!(has_agentic_transcript_contamination(&internal_leak));
+
+        let clean_linux = vec![
+            Message { role: "user".into(), content: MsgContent::Text("Check python version".into()) },
+            Message {
+                role: "assistant".into(),
+                content: MsgContent::Parts(vec![
+                    Part { kind: "tool".into(), text: r#"{"name":"terminal","arguments":{"command":"python3 --version"}}"#.into() },
+                    Part { kind: "tool_output".into(), text: "Python 3.12.3".into() },
+                    Part { kind: "text".into(), text: "Python 3.12.3 is installed.".into() },
+                ]),
+            },
+        ];
+        assert!(!has_agentic_transcript_contamination(&clean_linux));
     }
 }
