@@ -457,7 +457,7 @@ fn source_registry() -> Vec<SourceSpec> {
             name: "qyrou_reasoning",
             hf_name: "Qyrou/reasoning-corpus-4K-5M-v1",
             hf_subset: None,
-            revision: None,
+            revision: Some("refs/convert/parquet"),
             split: "train",
             data_files: &[],
             fmt: Fmt::ReasoningTrace,
@@ -1856,7 +1856,7 @@ fn resolve_source_urls(client: &Client, token: Option<&str>, spec: &SourceSpec) 
     if spec.revision == Some("refs/convert/parquet") || spec.hf_subset.is_some() {
         let sub = match spec.hf_subset {
             Some(s) => format!("{s}/{}", spec.split),
-            None => spec.split.to_string(),
+            None => String::new(),
         };
         if let Ok(files) = list_hf_tree(client, token, spec.hf_name, "refs%2Fconvert%2Fparquet", &sub) {
             let picked = filter_data_files(&files, spec.split);
@@ -1941,6 +1941,8 @@ fn resolve_source_urls(client: &Client, token: Option<&str>, spec: &SourceSpec) 
         .collect())
 }
 
+const MAX_INMEM_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap to prevent OOM SIGKILL
+
 fn download_bytes(client: &Client, token: Option<&str>, url: &str) -> Result<Bytes> {
     let mut last_err = None;
     for attempt in 0..6u32 {
@@ -1957,19 +1959,37 @@ fn download_bytes(client: &Client, token: Option<&str>, url: &str) -> Result<Byt
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok());
                 let is_encoded = resp.headers().contains_key(reqwest::header::CONTENT_ENCODING);
-                match resp.bytes() {
-                    Ok(b) => {
+                if let Some(exp) = expected_len {
+                    if exp > MAX_INMEM_DOWNLOAD_BYTES {
+                        return Err(anyhow!(
+                            "Refusing in-memory download for {url}: {exp} bytes exceeds {} MiB limit (use sharded parquet or streaming jsonl)",
+                            MAX_INMEM_DOWNLOAD_BYTES / (1024 * 1024)
+                        ));
+                    }
+                }
+                let mut buf = Vec::with_capacity(
+                    expected_len.unwrap_or(0).min(64 * 1024 * 1024) as usize,
+                );
+                let mut limited = resp.take(MAX_INMEM_DOWNLOAD_BYTES + 1);
+                match limited.read_to_end(&mut buf) {
+                    Ok(_) => {
+                        if (buf.len() as u64) > MAX_INMEM_DOWNLOAD_BYTES {
+                            return Err(anyhow!(
+                                "Refusing in-memory download for {url}: stream exceeded {} MiB limit",
+                                MAX_INMEM_DOWNLOAD_BYTES / (1024 * 1024)
+                            ));
+                        }
                         if let Some(exp) = expected_len {
-                            if !is_encoded && b.len() as u64 != exp {
+                            if !is_encoded && buf.len() as u64 != exp {
                                 last_err = Some(anyhow!(
                                     "Truncated download for {url}: got {} bytes, expected {exp}",
-                                    b.len()
+                                    buf.len()
                                 ));
                             } else {
-                                return Ok(b);
+                                return Ok(Bytes::from(buf));
                             }
                         } else {
-                            return Ok(b);
+                            return Ok(Bytes::from(buf));
                         }
                     }
                     Err(e) => last_err = Some(anyhow!("{e}")),
@@ -2000,6 +2020,89 @@ fn download_bytes(client: &Client, token: Option<&str>, url: &str) -> Result<Byt
         std::thread::sleep(delay);
     }
     Err(last_err.unwrap_or_else(|| anyhow!("Download failed: {url}")))
+}
+
+fn ingest_jsonl_reader<R: Read>(
+    reader: R,
+    spec: &SourceSpec,
+    re: &ConvertersRegex,
+    seen: &mut FxHashSet<u64>,
+    count: &mut usize,
+    writer: &mut BufWriter<File>,
+) -> Result<()> {
+    let br = BufReader::with_capacity(256 * 1024, reader);
+    for line_res in br.lines() {
+        if *count >= spec.max_rows {
+            break;
+        }
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => continue,
+        };
+        let s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(s) {
+            if !ingest_value_row(&val, spec, re, seen, count, writer)? {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stream_jsonl_url(
+    client: &Client,
+    token: Option<&str>,
+    url: &str,
+    is_gz: bool,
+    spec: &SourceSpec,
+    re: &ConvertersRegex,
+    seen: &mut FxHashSet<u64>,
+    count: &mut usize,
+    writer: &mut BufWriter<File>,
+) -> Result<()> {
+    let mut last_err = None;
+    for attempt in 0..6u32 {
+        let mut req = client.get(url);
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        let mut retry_after_secs: Option<u64> = None;
+        match req.send() {
+            Ok(resp) if resp.status().is_success() => {
+                return if is_gz {
+                    ingest_jsonl_reader(MultiGzDecoder::new(resp), spec, re, seen, count, writer)
+                } else {
+                    ingest_jsonl_reader(resp, spec, re, seen, count, writer)
+                };
+            }
+            Ok(resp) => {
+                let st = resp.status();
+                if matches!(st.as_u16(), 429 | 503) {
+                    retry_after_secs = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|s| s.clamp(1, 60));
+                }
+                last_err = Some(anyhow!("HTTP {st} for {url}"));
+                if matches!(st.as_u16(), 401 | 403 | 404) {
+                    break;
+                }
+            }
+            Err(e) => last_err = Some(anyhow!("{e}")),
+        }
+        let jitter_ms = (hash_str(url) ^ (attempt as u64 * 0x9E37_79B9)) % 400;
+        let delay = match retry_after_secs {
+            Some(secs) => Duration::from_secs(secs) + Duration::from_millis(jitter_ms),
+            None => Duration::from_millis(500u64.saturating_mul(1u64 << attempt.min(5)) + jitter_ms),
+        };
+        std::thread::sleep(delay);
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("Streaming download failed: {url}")))
 }
 
 #[inline]
@@ -2225,6 +2328,20 @@ fn fetch_or_load_external_source(
     for (rpath, url) in &urls {
         if count >= spec.max_rows {
             break;
+        }
+        let low = rpath.to_ascii_lowercase();
+        if low.ends_with(".jsonl") || low.ends_with(".jsonl.gz") {
+            let is_gz = low.ends_with(".gz");
+            if let Err(e) =
+                stream_jsonl_url(client, token, url, is_gz, spec, re, &mut seen, &mut count, &mut writer)
+            {
+                had_error = true;
+                println!("  [WARN]  {:28} stream failed on {rpath}: {e}", spec.name);
+                if e.to_string().contains("HTTP 401") || e.to_string().contains("HTTP 403") {
+                    break;
+                }
+            }
+            continue;
         }
         match download_bytes(client, token, url) {
             Ok(data) => {
@@ -3395,5 +3512,55 @@ mod tests {
             },
         ];
         assert!(!has_agentic_transcript_contamination(&clean_linux));
+    }
+
+    #[test]
+    fn test_qyrou_parquet_revision_and_streaming_jsonl_cap() {
+        // 1. qyrou_reasoning must use sharded refs/convert/parquet to prevent OOM on 3.67M-row main file
+        let reg = source_registry();
+        let qyrou = reg.iter().find(|s| s.name == "qyrou_reasoning").expect("qyrou_reasoning in registry");
+        assert_eq!(qyrou.revision, Some("refs/convert/parquet"));
+
+        // 2. Streaming JSONL reader stops immediately at spec.max_rows without consuming trailing stream
+        struct CappedStream {
+            lines: Vec<String>,
+            idx: usize,
+            reads: usize,
+        }
+        impl Read for CappedStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.idx >= self.lines.len() {
+                    return Ok(0);
+                }
+                self.reads += 1;
+                let bytes = self.lines[self.idx].as_bytes();
+                let n = bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&bytes[..n]);
+                self.idx += 1;
+                Ok(n)
+            }
+        }
+
+        let mut lines = Vec::new();
+        for i in 0..20 {
+            lines.push(format!(
+                r#"{{"question":"What is port {}?","reasoning":"Check service {}","answer":"Service {}."}}"#,
+                i, i, i
+            ) + "\n");
+        }
+        let mut spec = qyrou.clone();
+        spec.max_rows = 3;
+        let re = ConvertersRegex::new();
+        let mut seen = FxHashSet::default();
+        let mut count = 0usize;
+        let tmp_path = std::env::temp_dir().join(format!("fast_sft_stream_test_{}.jsonl", std::process::id()));
+        let mut writer = BufWriter::new(File::create(&tmp_path).unwrap());
+        let mut stream = CappedStream { lines, idx: 0, reads: 0 };
+        ingest_jsonl_reader(&mut stream, &spec, &re, &mut seen, &mut count, &mut writer).unwrap();
+        writer.flush().unwrap();
+        let _ = fs::remove_file(&tmp_path);
+
+        assert_eq!(count, 3);
+        assert!(stream.idx < 10, "Expected early stop after max_rows, consumed {} lines", stream.idx);
     }
 }
