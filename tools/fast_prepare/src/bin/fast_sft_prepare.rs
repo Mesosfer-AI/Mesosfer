@@ -86,9 +86,9 @@ struct ToolCallPayload<'a> {
 
 const DEFAULT_SOURCES: &str = concat!(
     "primus_instruct,primus_reasoning,aquilax_security_reasoning,",
-    "trendyol_cyber_sft,fenrir_v2,cybernative_vuln_dpo,",
-    "alpaca_gpt4_indonesian,code_feedback,qyrou_reasoning,",
-    "hermes_func_calling,hermes_glaive_func_calling,nemotron_agentic_tool_calling"
+    "cybernative_vuln_dpo,alpaca_gpt4_indonesian,code_feedback,",
+    "qyrou_reasoning,hermes_func_calling,hermes_glaive_func_calling,",
+    "nemotron_agentic_tool_calling"
 );
 
 #[derive(Parser, Debug)]
@@ -172,9 +172,9 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::Messages,
             output_file: "primus_instruct.jsonl",
-            max_rows: 40_000,
+            max_rows: 10_000,
             gated: true,
-            epochs: 1,
+            epochs: 2,
         },
         SourceSpec {
             name: "primus_reasoning",
@@ -185,9 +185,9 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::Messages,
             output_file: "primus_reasoning.jsonl",
-            max_rows: 20_000,
+            max_rows: 10_000,
             gated: true,
-            epochs: 1,
+            epochs: 2,
         },
         SourceSpec {
             name: "aquilax_security_reasoning",
@@ -267,9 +267,9 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::ShareGptToolCalls,
             output_file: "hermes_func_calling_sft.jsonl",
-            max_rows: 15_000,
+            max_rows: 10_000,
             gated: false,
-            epochs: 2,
+            epochs: 3,
         },
         SourceSpec {
             name: "hermes_glaive_func_calling",
@@ -280,9 +280,9 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::ShareGptToolCalls,
             output_file: "hermes_glaive_func_calling_sft.jsonl",
-            max_rows: 10_000,
+            max_rows: 6_000,
             gated: false,
-            epochs: 1,
+            epochs: 2,
         },
         SourceSpec {
             name: "kimi_k3_traces",
@@ -306,7 +306,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::Messages,
             output_file: "code_feedback_sft.jsonl",
-            max_rows: 25_000,
+            max_rows: 15_000,
             gated: false,
             epochs: 1,
         },
@@ -358,7 +358,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::Auto,
             output_file: "alpaca_gpt4_indonesian_sft.jsonl",
-            max_rows: 25_000,
+            max_rows: 18_000,
             gated: false,
             epochs: 1,
         },
@@ -462,7 +462,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::ReasoningTrace,
             output_file: "qyrou_reasoning_sft.jsonl",
-            max_rows: 12_000,
+            max_rows: 8_000,
             gated: false,
             epochs: 1,
         },
@@ -475,7 +475,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::OpenAiToolCalls,
             output_file: "nemotron_agentic_tool_calling_sft.jsonl",
-            max_rows: 15_000,
+            max_rows: 2_000,
             gated: false,
             epochs: 1,
         },
@@ -818,8 +818,148 @@ fn has_clean_ending(msgs: &[Message]) -> bool {
     true
 }
 
+fn format_single_tool_spec(item: &Value) -> Option<String> {
+    let to = item.as_object()?;
+    let fn_obj = to.get("function").and_then(|f| f.as_object()).unwrap_or(to);
+    let name = fn_obj.get("name").and_then(|v| v.as_str())?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let raw_desc = fn_obj
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let desc_collapsed: String = raw_desc.split_whitespace().collect::<Vec<_>>().join(" ");
+    let desc = if desc_collapsed.chars().count() > 160 {
+        let mut t: String = desc_collapsed.chars().take(157).collect();
+        t.push_str("...");
+        t
+    } else {
+        desc_collapsed
+    };
+    let arg_keys: Vec<&str> = fn_obj
+        .get("parameters")
+        .and_then(|p| p.get("properties"))
+        .and_then(|p| p.as_object())
+        .map(|props| props.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    let mut line = format!("- {name}");
+    if !desc.is_empty() {
+        line.push_str(": ");
+        line.push_str(&desc);
+    }
+    if !arg_keys.is_empty() {
+        line.push_str(" (arguments: ");
+        line.push_str(&arg_keys.join(", "));
+        line.push(')');
+    }
+    Some(line)
+}
+
+fn parse_hermes_tools_xml_block(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stream_ok = true;
+    for res in serde_json::Deserializer::from_str(trimmed).into_iter::<Value>() {
+        match res {
+            Ok(Value::Array(arr)) => {
+                for item in &arr {
+                    if let Some(l) = format_single_tool_spec(item) {
+                        out.push(l);
+                    }
+                }
+            }
+            Ok(val @ Value::Object(_)) => {
+                if let Some(l) = format_single_tool_spec(&val) {
+                    out.push(l);
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                stream_ok = false;
+                break;
+            }
+        }
+    }
+    if stream_ok && !out.is_empty() {
+        return out;
+    }
+    out.clear();
+    for line in trimmed.lines() {
+        let l = line.trim().trim_end_matches(',');
+        if l.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(l) {
+            if let Some(formatted) = format_single_tool_spec(&val) {
+                out.push(formatted);
+            }
+        }
+    }
+    out
+}
+
+/// Rewrites NousResearch Hermes `<tools>...</tools>` XML boilerplate in the first user turn
+/// into Mesosfer's canonical `<query>\n\nAvailable tools:\n- <name>: <desc> (arguments: ...)` format
+/// while preserving all candidate/distractor tools.
+fn normalize_hermes_tools_prompt(msgs: &mut [Message]) {
+    let Some(first_user) = msgs.iter_mut().find(|m| m.role == "user") else {
+        return;
+    };
+    let MsgContent::Text(ref mut s) = first_user.content else {
+        return;
+    };
+    // Skip empty prose example tags such as `within <tools></tools> XML tags`
+    let mut search_from = 0usize;
+    let mut found: Option<(usize, Vec<String>)> = None;
+    while let Some(rel_open) = s[search_from..].find("<tools>") {
+        let inner_start = search_from + rel_open + "<tools>".len();
+        let Some(rel_close) = s[inner_start..].find("</tools>") else {
+            break;
+        };
+        let close_idx = inner_start + rel_close;
+        let parsed = parse_hermes_tools_xml_block(&s[inner_start..close_idx]);
+        if !parsed.is_empty() {
+            found = Some((close_idx, parsed));
+            break;
+        }
+        search_from = close_idx + "</tools>".len();
+    }
+    let Some((close_idx, tool_lines)) = found else {
+        return;
+    };
+
+    let after_tools = &s[close_idx + "</tools>".len()..];
+    let query_raw = if let Some(tc_end) = after_tools.rfind("</tool_call>") {
+        after_tools[tc_end + "</tool_call>".len()..].trim()
+    } else if let Some(split_idx) = after_tools.find("\n\n") {
+        let head = after_tools[..split_idx].trim();
+        let tail = after_tools[split_idx + 2..].trim();
+        let is_boilerplate = head.contains("pydantic")
+            || head.contains("For each function call")
+            || head.contains("Use the following")
+            || head.contains("json schema");
+        if is_boilerplate && !tail.is_empty() {
+            tail
+        } else {
+            after_tools.trim()
+        }
+    } else {
+        after_tools.trim()
+    };
+
+    if query_raw.is_empty() {
+        return;
+    }
+    *s = format!("{query_raw}\n\nAvailable tools:\n{}", tool_lines.join("\n"));
+}
+
 fn ensure_tool_schema_in_prompt(msgs: &mut [Message]) {
-    let mut tool_names: Vec<String> = Vec::new();
+    let mut tools: Vec<(String, Vec<String>)> = Vec::new();
     for m in msgs.iter() {
         if m.role != "assistant" {
             continue;
@@ -829,8 +969,21 @@ fn ensure_tool_schema_in_prompt(msgs: &mut [Message]) {
                 if p.kind == "tool" {
                     if let Ok(v) = serde_json::from_str::<Value>(&p.text) {
                         if let Some(name) = v.get("name").and_then(|x| x.as_str()).map(str::trim) {
-                            if !name.is_empty() && !tool_names.iter().any(|n| n == name) {
-                                tool_names.push(name.to_string());
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let entry = if let Some(pos) = tools.iter().position(|(n, _)| n == name) {
+                                &mut tools[pos].1
+                            } else {
+                                tools.push((name.to_string(), Vec::new()));
+                                &mut tools.last_mut().unwrap().1
+                            };
+                            if let Some(args_obj) = v.get("arguments").and_then(|a| a.as_object()) {
+                                for k in args_obj.keys() {
+                                    if !entry.iter().any(|existing| existing == k) {
+                                        entry.push(k.clone());
+                                    }
+                                }
                             }
                         }
                     }
@@ -838,7 +991,7 @@ fn ensure_tool_schema_in_prompt(msgs: &mut [Message]) {
             }
         }
     }
-    if tool_names.is_empty() {
+    if tools.is_empty() {
         return;
     }
 
@@ -858,12 +1011,17 @@ fn ensure_tool_schema_in_prompt(msgs: &mut [Message]) {
     if let Some(first_user) = msgs.iter_mut().find(|m| m.role == "user") {
         if let MsgContent::Text(s) = &mut first_user.content {
             s.push_str("\n\nAvailable tools:\n");
-            for (idx, name) in tool_names.iter().enumerate() {
+            for (idx, (name, arg_keys)) in tools.iter().enumerate() {
                 if idx > 0 {
                     s.push('\n');
                 }
                 s.push_str("- ");
                 s.push_str(name);
+                if !arg_keys.is_empty() {
+                    s.push_str(" (arguments: ");
+                    s.push_str(&arg_keys.join(", "));
+                    s.push(')');
+                }
             }
         }
     }
@@ -883,6 +1041,7 @@ fn sanitize_and_validate(
     if !is_valid_conversation(&msgs) {
         return None;
     }
+    normalize_hermes_tools_prompt(&mut msgs);
     ensure_tool_schema_in_prompt(&mut msgs);
     if apply_char_cap && conversation_char_len(&msgs) > MAX_SFT_CONV_CHARS {
         return None;
@@ -2823,18 +2982,18 @@ fn main() -> Result<()> {
     // Build Phase 2 source list:
     // (name, epochs, path, apply_char_cap, require_clean_ending, filter_agentic, max_rows)
     let mut local_specs: Vec<(&str, usize, bool, bool)> = vec![
-        ("identity_conversations.jsonl", 16, false, false),
-        ("identity_conversations_en.jsonl", 16, false, false),
+        ("identity_conversations.jsonl", 3, false, false),
+        ("identity_conversations_en.jsonl", 3, false, false),
         ("rules.jsonl", 2, false, false),
-        ("cyber_defensive_conversations.jsonl", 6, false, false),
-        ("cyber_defensive_conversations_en.jsonl", 6, false, false),
-        ("cloud_security_sft.jsonl", 8, false, false),
-        ("cloud_security_sft_en.jsonl", 8, false, false),
-        ("tool_oriented_cyber_sft.jsonl", 8, false, false),
+        ("cyber_defensive_conversations.jsonl", 1, false, false),
+        ("cyber_defensive_conversations_en.jsonl", 1, false, false),
+        ("cloud_security_sft.jsonl", 4, false, false),
+        ("cloud_security_sft_en.jsonl", 4, false, false),
+        ("tool_oriented_cyber_sft.jsonl", 4, false, false),
         ("gemini_teacher_conversations.jsonl", 4, true, false),
-        ("instruction_following_conversations_en.jsonl", 4, false, false),
-        ("tool_calling_conversations_en.jsonl", 6, false, false),
-        ("real_agentic_tool_calling_sft.jsonl", 6, false, false),
+        ("instruction_following_conversations_en.jsonl", 3, false, false),
+        ("tool_calling_conversations_en.jsonl", 4, false, false),
+        ("real_agentic_tool_calling_sft.jsonl", 4, false, false),
         ("agentic_coding_sft.jsonl", 1, false, true),
         ("offensive_agentic_lab_sft.jsonl", 1, false, false),
     ];
@@ -2861,7 +3020,8 @@ fn main() -> Result<()> {
         }
     }
     for (name, epochs, max_rows, path) in external_paths {
-        phase2_sources.push((name, epochs, path, true, false, false, Some(max_rows)));
+        let req_clean = name == "alpaca_gpt4_indonesian";
+        phase2_sources.push((name, epochs, path, true, req_clean, false, Some(max_rows)));
     }
 
     // Phase 2: Stream one source at a time -> multi-core Rayon BPE -> flat TokenArena (no epoch clones)
@@ -2946,14 +3106,32 @@ fn main() -> Result<()> {
     let mut rng = StdRng::seed_from_u64(42);
     train_order.shuffle(&mut rng);
 
-    if val_order.is_empty() && train_order.len() > 20 {
-        let take = (train_order.len() / 100).clamp(16, 512);
-        let carved = train_order.split_off(train_order.len() - take);
-        for id in carved {
-            let vid = val_arena.push(train_arena.slice(id));
-            val_order.push(vid);
+    // Always carve 128 disjoint holdout conversations from the diverse mixture (when large enough)
+    // so val_bpb measures genuine unseen generalization across coding, tools, ID, and reasoning.
+    let holdout_target = if val_order.is_empty() && train_order.len() > 20 {
+        (train_order.len() / 100).clamp(16, 512)
+    } else if train_order.len() > 1000 {
+        128
+    } else {
+        0
+    };
+    if holdout_target > 0 {
+        let mut carved_set: FxHashSet<usize> = FxHashSet::default();
+        for &id in train_order.iter().rev() {
+            if carved_set.insert(id) {
+                let vid = val_arena.push(train_arena.slice(id));
+                val_order.push(vid);
+                if carved_set.len() >= holdout_target {
+                    break;
+                }
+            }
         }
-        println!("[FAST_SFT] No local val jsonl found; carved {} holdout convs", val_order.len());
+        train_order.retain(|id| !carved_set.contains(id));
+        println!(
+            "[FAST_SFT] Carved {} disjoint holdout convs into val (total val={})",
+            carved_set.len(),
+            val_order.len()
+        );
     }
 
     if train_order.is_empty() {
@@ -3412,7 +3590,9 @@ mod tests {
         let injected = sanitize_and_validate(raw_tool_conv, &re, false).unwrap();
         assert_eq!(
             injected[0].content,
-            MsgContent::Text("Check service ports\n\nAvailable tools:\n- terminal\n- http_probe".into())
+            MsgContent::Text(
+                "Check service ports\n\nAvailable tools:\n- terminal (arguments: command)\n- http_probe (arguments: url)".into()
+            )
         );
 
         // Must NOT duplicate Available tools: if already declared in system or user message
@@ -3562,5 +3742,59 @@ mod tests {
 
         assert_eq!(count, 3);
         assert!(stream.idx < 10, "Expected early stop after max_rows, consumed {} lines", stream.idx);
+    }
+
+    #[test]
+    fn test_hermes_xml_tools_to_mesosfer_available_tools() {
+        let re = ConvertersRegex::new();
+        let hermes_prompt = concat!(
+            "You are a function calling AI model. You are provided with function signatures within <tools></tools> XML tags. ",
+            "Here are the available tools: <tools> [",
+            r#"{"type":"function","function":{"name":"nmap_scan","description":"Scan TCP ports on an authorized host","parameters":{"type":"object","properties":{"target":{"type":"string"},"ports":{"type":"string"}}}}},"#,
+            r#"{"type":"function","function":{"name":"whois_lookup","description":"Look up domain registration info","parameters":{"type":"object","properties":{"domain":{"type":"string"}}}}}"#,
+            "] </tools> Use the following pydantic model json schema for each tool call:\n",
+            "<tool_call>\n{\"arguments\": <args-dict>, \"name\": <function-name>}\n</tool_call>\n\n",
+            "Check open ports on 10.0.0.5."
+        );
+        let conv = vec![
+            Message { role: "user".into(), content: MsgContent::Text(hermes_prompt.into()) },
+            Message {
+                role: "assistant".into(),
+                content: MsgContent::Parts(vec![
+                    Part {
+                        kind: "tool".into(),
+                        text: r#"{"name":"nmap_scan","arguments":{"target":"10.0.0.5","ports":"1-1024"}}"#.into(),
+                    },
+                ]),
+            },
+        ];
+        let cleaned = sanitize_and_validate(conv, &re, false).unwrap();
+        assert_eq!(
+            cleaned[0].content,
+            MsgContent::Text(
+                "Check open ports on 10.0.0.5.\n\nAvailable tools:\n- nmap_scan: Scan TCP ports on an authorized host (arguments: ports, target)\n- whois_lookup: Look up domain registration info (arguments: domain)".into()
+            )
+        );
+
+        // Multi-line pretty-printed JSON objects inside <tools>...</tools> with plain-text (no-tool) assistant reply
+        let multiline_prompt = concat!(
+            "You are provided with function signatures within <tools></tools> XML tags.\n",
+            "<tools>\n",
+            "{\n  \"name\": \"dns_lookup\",\n  \"description\": \"Resolve DNS records\",\n  \"parameters\": {\n    \"type\": \"object\",\n    \"properties\": {\"host\": {\"type\": \"string\"}}\n  }\n}\n",
+            "{\n  \"name\": \"ping_host\",\n  \"description\": \"Check ICMP reachability\",\n  \"parameters\": {\n    \"type\": \"object\",\n    \"properties\": {\"ip\": {\"type\": \"string\"}}\n  }\n}\n",
+            "</tools>\n\n",
+            "What is TLS 1.3?"
+        );
+        let no_tool_conv = vec![
+            Message { role: "user".into(), content: MsgContent::Text(multiline_prompt.into()) },
+            Message { role: "assistant".into(), content: MsgContent::Text("TLS 1.3 is a cryptographic transport protocol.".into()) },
+        ];
+        let cleaned_no_tool = sanitize_and_validate(no_tool_conv, &re, false).unwrap();
+        assert_eq!(
+            cleaned_no_tool[0].content,
+            MsgContent::Text(
+                "What is TLS 1.3?\n\nAvailable tools:\n- dns_lookup: Resolve DNS records (arguments: host)\n- ping_host: Check ICMP reachability (arguments: ip)".into()
+            )
+        );
     }
 }
