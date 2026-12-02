@@ -279,17 +279,22 @@ fn get_lr_multiplier(
     }
 }
 
-fn get_muon_momentum(it: usize, num_iterations: usize, warmdown_ratio: f32) -> f32 {
+fn get_muon_momentum(it: usize, num_iterations: usize, warmdown_ratio: f32, sft_mode: bool) -> f32 {
     let warmdown_iters = ((warmdown_ratio * (num_iterations as f32)).round() as usize).max(1);
     let warmdown_start = num_iterations.saturating_sub(warmdown_iters);
-    if it < 400 {
-        let frac = (it as f32) / 400.0;
-        (1.0 - frac) * 0.85 + frac * 0.97
+    let (ramp, peak) = if sft_mode {
+        (200usize.min((num_iterations / 3).max(1)), 0.95f32)
+    } else {
+        (400usize, 0.97f32)
+    };
+    if it < ramp {
+        let frac = (it as f32) / (ramp as f32);
+        (1.0 - frac) * 0.85 + frac * peak
     } else if it >= warmdown_start {
         let progress = ((it - warmdown_start) as f32) / (warmdown_iters as f32);
-        0.97 * (1.0 - progress) + 0.90 * progress
+        peak * (1.0 - progress) + 0.90 * progress
     } else {
-        0.97
+        peak
     }
 }
 
@@ -830,12 +835,12 @@ fn main() {
                 args.warmdown_ratio,
                 args.final_lr_frac,
             );
-        let muon_mom = if args.sft_mode {
-            let frac = ((step as f32) / 300.0).min(1.0);
-            (1.0 - frac) * 0.85 + frac * 0.95
-        } else {
-            get_muon_momentum(step, args.num_iterations, args.warmdown_ratio)
-        };
+        let muon_mom = get_muon_momentum(
+            step,
+            args.num_iterations,
+            args.warmdown_ratio,
+            args.sft_mode,
+        );
         let muon_wd = get_weight_decay(step, args.num_iterations, weight_decay_scaled);
 
         let (_gnorm, ok) = model.opt.clip_grads(args.grad_clip, &stream);
