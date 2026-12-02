@@ -76,6 +76,7 @@ const FORBIDDEN_SPECIAL_TOKENS: &[&str] = &[
     "<|begin_of_text|>",
     "<|end_of_text|>",
     "<|end_of_msg|>",
+    "<|reserved_special_token_",
 ];
 
 #[derive(Serialize)]
@@ -87,8 +88,7 @@ struct ToolCallPayload<'a> {
 const DEFAULT_SOURCES: &str = concat!(
     "primus_instruct,primus_reasoning,aquilax_security_reasoning,",
     "cybernative_vuln_dpo,alpaca_gpt4_indonesian,code_feedback,",
-    "qyrou_reasoning,hermes_func_calling,hermes_glaive_func_calling,",
-    "nemotron_agentic_tool_calling"
+    "hermes_func_calling,hermes_glaive_func_calling,nemotron_agentic_tool_calling"
 );
 
 #[derive(Parser, Debug)]
@@ -174,7 +174,7 @@ fn source_registry() -> Vec<SourceSpec> {
             output_file: "primus_instruct.jsonl",
             max_rows: 10_000,
             gated: true,
-            epochs: 2,
+            epochs: 1,
         },
         SourceSpec {
             name: "primus_reasoning",
@@ -187,7 +187,7 @@ fn source_registry() -> Vec<SourceSpec> {
             output_file: "primus_reasoning.jsonl",
             max_rows: 10_000,
             gated: true,
-            epochs: 2,
+            epochs: 1,
         },
         SourceSpec {
             name: "aquilax_security_reasoning",
@@ -230,7 +230,7 @@ fn source_registry() -> Vec<SourceSpec> {
             output_file: "cybernative_vuln_dpo_sft.jsonl",
             max_rows: 10_000,
             gated: false,
-            epochs: 3,
+            epochs: 1,
         },
         SourceSpec {
             name: "tiamz_cybersec",
@@ -269,7 +269,7 @@ fn source_registry() -> Vec<SourceSpec> {
             output_file: "hermes_func_calling_sft.jsonl",
             max_rows: 10_000,
             gated: false,
-            epochs: 3,
+            epochs: 1,
         },
         SourceSpec {
             name: "hermes_glaive_func_calling",
@@ -282,7 +282,7 @@ fn source_registry() -> Vec<SourceSpec> {
             output_file: "hermes_glaive_func_calling_sft.jsonl",
             max_rows: 6_000,
             gated: false,
-            epochs: 2,
+            epochs: 1,
         },
         SourceSpec {
             name: "kimi_k3_traces",
@@ -530,11 +530,11 @@ impl ConvertersRegex {
     fn new() -> Self {
         Self {
             think_prefix: Regex::new(
-                r"(?s)^\s*(?:<think>|<thinking>|<\|begin_of_thought\|>)\s*(.*?)\s*(?:</think>|</thinking>|<\|end_of_thought\|>)\s*(.+)$",
+                r"(?s)^\s*(?:<think>|<thinking>|<\|begin_of_thought\|>|<\|reserved_special_token_0\|>)\s*(.*?)\s*(?:</think>|</thinking>|<\|end_of_thought\|>|<\|reserved_special_token_1\|>)\s*(.+)$",
             )
             .unwrap(),
             think_only: Regex::new(
-                r"(?s)^\s*(?:<think>|<thinking>|<\|begin_of_thought\|>)\s*(.*?)\s*(?:</think>|</thinking>|<\|end_of_thought\|>)\s*$",
+                r"(?s)^\s*(?:<think>|<thinking>|<\|begin_of_thought\|>|<\|reserved_special_token_0\|>)\s*(.*?)\s*(?:</think>|</thinking>|<\|end_of_thought\|>|<\|reserved_special_token_1\|>)\s*$",
             )
             .unwrap(),
             tool_call_tag: Regex::new(r"(?s)<tool_call>\s*(.*?)\s*</tool_call>").unwrap(),
@@ -916,20 +916,30 @@ fn normalize_hermes_tools_prompt(msgs: &mut [Message]) {
     // Skip empty prose example tags such as `within <tools></tools> XML tags`
     let mut search_from = 0usize;
     let mut found: Option<(usize, Vec<String>)> = None;
+    let mut empty_array_close: Option<usize> = None;
     while let Some(rel_open) = s[search_from..].find("<tools>") {
         let inner_start = search_from + rel_open + "<tools>".len();
         let Some(rel_close) = s[inner_start..].find("</tools>") else {
             break;
         };
         let close_idx = inner_start + rel_close;
-        let parsed = parse_hermes_tools_xml_block(&s[inner_start..close_idx]);
+        let inner = &s[inner_start..close_idx];
+        let parsed = parse_hermes_tools_xml_block(inner);
         if !parsed.is_empty() {
             found = Some((close_idx, parsed));
             break;
         }
+        if inner.trim() == "[]" {
+            empty_array_close = Some(close_idx);
+        }
         search_from = close_idx + "</tools>".len();
     }
-    let Some((close_idx, tool_lines)) = found else {
+
+    let (close_idx, tool_lines) = if let Some(pair) = found {
+        pair
+    } else if let Some(c_idx) = empty_array_close {
+        (c_idx, Vec::new())
+    } else {
         return;
     };
 
@@ -955,7 +965,11 @@ fn normalize_hermes_tools_prompt(msgs: &mut [Message]) {
     if query_raw.is_empty() {
         return;
     }
-    *s = format!("{query_raw}\n\nAvailable tools:\n{}", tool_lines.join("\n"));
+    if tool_lines.is_empty() {
+        *s = query_raw.to_string();
+    } else {
+        *s = format!("{query_raw}\n\nAvailable tools:\n{}", tool_lines.join("\n"));
+    }
 }
 
 fn ensure_tool_schema_in_prompt(msgs: &mut [Message]) {
@@ -1042,6 +1056,22 @@ fn sanitize_and_validate(
         return None;
     }
     normalize_hermes_tools_prompt(&mut msgs);
+    let has_raw_tool_xml = msgs.iter().any(|m| {
+        m.role == "user"
+            && match &m.content {
+                MsgContent::Text(s) => {
+                    s.contains("<tools>") || s.contains("</tools>") || s.contains("<tool_call>")
+                }
+                MsgContent::Parts(ps) => ps.iter().any(|p| {
+                    p.text.contains("<tools>")
+                        || p.text.contains("</tools>")
+                        || p.text.contains("<tool_call>")
+                }),
+            }
+    });
+    if has_raw_tool_xml {
+        return None;
+    }
     ensure_tool_schema_in_prompt(&mut msgs);
     if apply_char_cap && conversation_char_len(&msgs) > MAX_SFT_CONV_CHARS {
         return None;
@@ -2982,18 +3012,19 @@ fn main() -> Result<()> {
     // Build Phase 2 source list:
     // (name, epochs, path, apply_char_cap, require_clean_ending, filter_agentic, max_rows)
     let mut local_specs: Vec<(&str, usize, bool, bool)> = vec![
-        ("identity_conversations.jsonl", 3, false, false),
-        ("identity_conversations_en.jsonl", 3, false, false),
-        ("rules.jsonl", 2, false, false),
+        ("identity_conversations.jsonl", 2, false, false),
+        ("identity_conversations_en.jsonl", 2, false, false),
+        ("rules.jsonl", 1, false, false),
         ("cyber_defensive_conversations.jsonl", 1, false, false),
         ("cyber_defensive_conversations_en.jsonl", 1, false, false),
-        ("cloud_security_sft.jsonl", 4, false, false),
-        ("cloud_security_sft_en.jsonl", 4, false, false),
-        ("tool_oriented_cyber_sft.jsonl", 4, false, false),
-        ("gemini_teacher_conversations.jsonl", 4, true, false),
-        ("instruction_following_conversations_en.jsonl", 3, false, false),
-        ("tool_calling_conversations_en.jsonl", 4, false, false),
-        ("real_agentic_tool_calling_sft.jsonl", 4, false, false),
+        ("cloud_security_sft.jsonl", 2, false, false),
+        ("cloud_security_sft_en.jsonl", 2, false, false),
+        ("tool_oriented_cyber_sft.jsonl", 2, false, false),
+        ("gemini_teacher_conversations.jsonl", 2, true, false),
+        ("technical_indonesian_sft.jsonl", 2, true, false),
+        ("instruction_following_conversations_en.jsonl", 2, false, false),
+        ("tool_calling_conversations_en.jsonl", 2, false, false),
+        ("real_agentic_tool_calling_sft.jsonl", 2, false, false),
         ("agentic_coding_sft.jsonl", 1, false, true),
         ("offensive_agentic_lab_sft.jsonl", 1, false, false),
     ];
@@ -3796,5 +3827,68 @@ mod tests {
                 "What is TLS 1.3?\n\nAvailable tools:\n- dns_lookup: Resolve DNS records (arguments: host)\n- ping_host: Check ICMP reachability (arguments: ip)".into()
             )
         );
+    }
+
+    #[test]
+    fn test_technical_indonesian_sft_loads_cleanly() {
+        let re = ConvertersRegex::new();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/sft/technical_indonesian_sft.jsonl");
+        let convs = load_jsonl_conversations(&path, &re, false, true, false, None)
+            .expect("load technical_indonesian_sft.jsonl");
+        assert_eq!(convs.len(), 300);
+
+        // Primus-Reasoning Llama-3 reserved special tokens must normalize into native think + text Parts
+        let primus_conv = vec![
+            Message { role: "user".into(), content: MsgContent::Text("Analyze SSH brute force.".into()) },
+            Message {
+                role: "assistant".into(),
+                content: MsgContent::Text(
+                    "<|reserved_special_token_0|>Okay, check auth.log.<|reserved_special_token_1|>Block the IP.".into(),
+                ),
+            },
+        ];
+        let norm_primus = sanitize_and_validate(primus_conv, &re, false).unwrap();
+        assert_eq!(
+            norm_primus[1].content,
+            MsgContent::Parts(vec![
+                Part { kind: "think".into(), text: "Okay, check auth.log.".into() },
+                Part { kind: "text".into(), text: "Block the IP.".into() },
+            ])
+        );
+
+        // Unclosed <|reserved_special_token_0|> must be rejected by FORBIDDEN_SPECIAL_TOKENS
+        let broken_primus = vec![
+            Message { role: "user".into(), content: MsgContent::Text("Analyze SSH brute force.".into()) },
+            Message {
+                role: "assistant".into(),
+                content: MsgContent::Text("<|reserved_special_token_0|>leak without close".into()),
+            },
+        ];
+        assert!(sanitize_and_validate(broken_primus, &re, false).is_none());
+
+        // Hermes empty 0-tool preamble must strip to clean user query
+        let zero_tools_prompt = concat!(
+            "You are a function calling AI model. You are provided with function signatures within <tools></tools> XML tags. ",
+            "Here are the available tools: <tools>\n[]\n</tools> Use the following pydantic schema:\n",
+            "<tool_call>\n{tool_call}\n</tool_call>\n\nHello there!"
+        );
+        let zero_tools_conv = vec![
+            Message { role: "user".into(), content: MsgContent::Text(zero_tools_prompt.into()) },
+            Message { role: "assistant".into(), content: MsgContent::Text("Hi! How can I help?".into()) },
+        ];
+        let cleaned_zero = sanitize_and_validate(zero_tools_conv, &re, false).unwrap();
+        assert_eq!(cleaned_zero[0].content, MsgContent::Text("Hello there!".into()));
+
+        // Malformed non-JSON <tools> block must be dropped so raw schema/type:'string' never leaks
+        let bad_tools_prompt = concat!(
+            "You are a function calling AI model. <tools>{'bad': 'python_dict'}</tools> ",
+            "<tool_call>\n{tool_call}\n</tool_call>\n\nCheck port 22."
+        );
+        let bad_tools_conv = vec![
+            Message { role: "user".into(), content: MsgContent::Text(bad_tools_prompt.into()) },
+            Message { role: "assistant".into(), content: MsgContent::Text("Checking port 22.".into()) },
+        ];
+        assert!(sanitize_and_validate(bad_tools_conv, &re, false).is_none());
     }
 }
