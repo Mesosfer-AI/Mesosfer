@@ -530,6 +530,7 @@ fn main() {
         matrix_lr: args.matrix_lr,
         weight_decay: weight_decay_scaled,
         batch_lr_scale,
+        sft_mode: args.sft_mode,
     };
     let rt = TrainRuntimeOpts {
         use_fa25: args.fa25,

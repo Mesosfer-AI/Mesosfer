@@ -365,6 +365,7 @@ __global__ void k_smear_fwd(
     const float* __restrict__ w_gate,
     float smear_lambda,
     float* __restrict__ sig_cache,
+    const uint16_t* __restrict__ doc_ids,
     int B, int T, int C
 ) {
     __shared__ float smem[32];
@@ -375,7 +376,12 @@ __global__ void k_smear_fwd(
     const __nv_bfloat16* xt = x + (int64_t)bt * C;
     __nv_bfloat16* yt = y + (int64_t)bt * C;
 
-    if (t == 0) {
+    bool doc_start = (t == 0) || (doc_ids != nullptr && doc_ids[bt] != doc_ids[bt - 1]);
+    if (doc_start) {
+        if (t >= 1 && threadIdx.x == 0) {
+            int b = bt / T;
+            sig_cache[(int64_t)b * (T - 1) + (t - 1)] = 0.0f;
+        }
         for (int j = threadIdx.x; j < C; j += blockDim.x) yt[j] = xt[j];
         return;
     }
@@ -404,6 +410,7 @@ __global__ void k_smear_bwd(
     const float* __restrict__ w_gate,
     float smear_lambda,
     const float* __restrict__ sig_cache,
+    const uint16_t* __restrict__ doc_ids,
     __nv_bfloat16* __restrict__ dx,
     float* __restrict__ dw_gate,
     float* __restrict__ d_lambda,
@@ -420,17 +427,19 @@ __global__ void k_smear_bwd(
     const __nv_bfloat16* xt = x + (int64_t)bt * C;
     __nv_bfloat16* dxt = dx + (int64_t)bt * C;
 
+    bool same_doc_next = (t < T - 1) && (doc_ids == nullptr || doc_ids[bt + 1] == doc_ids[bt]);
     float g_next = 0.0f;
     const __nv_bfloat16* dynext = nullptr;
-    if (t < T - 1) {
+    if (same_doc_next) {
         float s_next = sig_cache[(int64_t)b * (T - 1) + t];
         g_next = smear_lambda * s_next;
         dynext = dyt + C;
     }
 
+    bool same_doc_prev = (t >= 1) && (doc_ids == nullptr || doc_ids[bt] == doc_ids[bt - 1]);
     float dg = 0.0f;
     float s_cur = 0.0f;
-    if (t >= 1) {
+    if (same_doc_prev) {
         s_cur = sig_cache[(int64_t)b * (T - 1) + (t - 1)];
         const __nv_bfloat16* xprev = xt - C;
         float part = 0.0f;
@@ -441,17 +450,17 @@ __global__ void k_smear_bwd(
     }
 
     float d_dot = dg * smear_lambda * s_cur * (1.0f - s_cur);
-    if (t >= 1 && threadIdx.x == 0) {
+    if (same_doc_prev && threadIdx.x == 0) {
         atomicAdd(d_lambda, dg * s_cur);
     }
-    if (t >= 1 && threadIdx.x < 24) {
+    if (same_doc_prev && threadIdx.x < 24) {
         atomicAdd(&dw_gate[threadIdx.x], d_dot * __bfloat162float(xt[threadIdx.x]));
     }
 
     for (int j = threadIdx.x; j < C; j += blockDim.x) {
         float v = __bfloat162float(dyt[j]);
         if (dynext != nullptr) v += g_next * __bfloat162float(dynext[j]);
-        if (t >= 1 && j < 24) v += d_dot * w_gate[j];
+        if (same_doc_prev && j < 24) v += d_dot * w_gate[j];
         dxt[j] = __float2bfloat16_rn(v);
     }
 }
@@ -3145,12 +3154,12 @@ void launch_rmsnorm_bwd_bf16(const uint16_t* dy, const uint16_t* y, const float*
     k_rmsnorm_bwd_bf16<<<(unsigned int)n_rows, 256, 0, s>>>((const __nv_bfloat16*)dy, (const __nv_bfloat16*)y, inv_rms, (__nv_bfloat16*)dx, accumulate_dx != 0, n_rows, dim);
 }
 
-void launch_smear_fwd(const uint16_t* x, uint16_t* y, const float* w_gate, float smear_lambda, float* sig_cache, int B, int T, int C, cudaStream_t s) {
-    k_smear_fwd<<<(unsigned int)(B * T), 256, 0, s>>>((const __nv_bfloat16*)x, (__nv_bfloat16*)y, w_gate, smear_lambda, sig_cache, B, T, C);
+void launch_smear_fwd(const uint16_t* x, uint16_t* y, const float* w_gate, float smear_lambda, float* sig_cache, const uint16_t* doc_ids, int B, int T, int C, cudaStream_t s) {
+    k_smear_fwd<<<(unsigned int)(B * T), 256, 0, s>>>((const __nv_bfloat16*)x, (__nv_bfloat16*)y, w_gate, smear_lambda, sig_cache, doc_ids, B, T, C);
 }
 
-void launch_smear_bwd(const uint16_t* dy, const uint16_t* x, const float* w_gate, float smear_lambda, const float* sig_cache, uint16_t* dx, float* dw_gate, float* d_lambda, int B, int T, int C, cudaStream_t s) {
-    k_smear_bwd<<<(unsigned int)(B * T), 256, 0, s>>>((const __nv_bfloat16*)dy, (const __nv_bfloat16*)x, w_gate, smear_lambda, sig_cache, (__nv_bfloat16*)dx, dw_gate, d_lambda, B, T, C);
+void launch_smear_bwd(const uint16_t* dy, const uint16_t* x, const float* w_gate, float smear_lambda, const float* sig_cache, const uint16_t* doc_ids, uint16_t* dx, float* dw_gate, float* d_lambda, int B, int T, int C, cudaStream_t s) {
+    k_smear_bwd<<<(unsigned int)(B * T), 256, 0, s>>>((const __nv_bfloat16*)dy, (const __nv_bfloat16*)x, w_gate, smear_lambda, sig_cache, doc_ids, (__nv_bfloat16*)dx, dw_gate, d_lambda, B, T, C);
 }
 
 void launch_resid_x0_blend_fwd(const uint16_t* x, const uint16_t* x0, uint16_t* out, float rl, float x0l, size_t n, cudaStream_t s) {

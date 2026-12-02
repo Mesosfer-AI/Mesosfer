@@ -242,6 +242,8 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
             is_full_right = (right < 0) or (right >= seq_len) or (right == 0 and causal)
             if is_full_left and is_full_right:
                 return _fa2.flash_attn_func(q, k, v, causal=causal, window_size=(-1, -1))
+        if causal and window_size[0] < 0 and window_size[1] <= 0:
+            window_size = (-1, -1)
         return _fa2.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
 
     # SDPA fallback: transpose (B, T, H, D) -> (B, H, T, D)
@@ -277,6 +279,8 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
             causal=causal, window_size=window_size
         )
     if ATTENTION_BACKEND == "fa2" and getattr(_fa2, "flash_attn_with_kvcache", None) is not None and not _is_rocm():
+        if causal and window_size[0] < 0 and window_size[1] <= 0:
+            window_size = (-1, -1)
         return _fa2.flash_attn_with_kvcache(
             q, k_cache, v_cache, k=k, v=v, cache_seqlens=cache_seqlens,
             causal=causal, window_size=window_size

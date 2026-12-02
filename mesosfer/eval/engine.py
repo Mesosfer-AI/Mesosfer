@@ -17,7 +17,7 @@ import signal
 import warnings
 from contextlib import contextmanager
 from collections import deque
-from mesosfer.utils.common import compute_init, autodetect_device_type
+from mesosfer.utils.common import compute_init, autodetect_device_type, COMPUTE_DTYPE
 from mesosfer.utils.checkpoint_manager import load_model
 
 # -----------------------------------------------------------------------------
@@ -230,6 +230,7 @@ class RowState:
     # Per-row state tracking during generation
     def __init__(self, current_tokens=None):
         self.current_tokens = current_tokens or [] # Current token sequence for this row
+        self.generated_tokens = [] # Only model-sampled tokens (excludes prompt & forced tool outputs)
         self.forced_tokens = deque() # Queue of tokens to force inject
         self.in_tool_block = False # Whether we are inside a tool call block
         self.tool_tokens = [] # Tokens of the current tool call payload
@@ -261,7 +262,7 @@ class Engine:
         # As a quick hack, we're making generate() function inherit and know about this repo-wise assumption.
         # I think there has to be a bigger refactor to deal with device/dtype tracking across the codebase.
         # In particular, the KVCache should allocate its tensors lazily
-        dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        dtype = COMPUTE_DTYPE if device.type == "cuda" else torch.float32
         rng = torch.Generator(device=device)
         rng.manual_seed(seed)
 
@@ -331,9 +332,10 @@ class Engine:
             if all(state.completed for state in row_states):
                 break
 
-            # Apply repetition penalty if configured (never penalizing special tokens)
+            # Apply repetition penalty only to assistant-generated tokens (never penalizing prompt,
+            # forced tool outputs, or special delimiters).
             if repetition_penalty > 1.0:
-                history = [state.current_tokens for state in row_states]
+                history = [state.generated_tokens for state in row_states]
                 logits_to_sample = apply_repetition_penalty(
                     logits.clone(), history, repetition_penalty, exclude_tokens=special_token_ids
                 )
@@ -361,6 +363,8 @@ class Engine:
                 token_column.append(next_token)
                 # Update the state of this row to include the next token
                 state.current_tokens.append(next_token)
+                if not is_forced:
+                    state.generated_tokens.append(next_token)
                 # On <|assistant_end|> or <|bos|>, mark the row as completed
                 if next_token == assistant_end or next_token == bos:
                     state.completed = True

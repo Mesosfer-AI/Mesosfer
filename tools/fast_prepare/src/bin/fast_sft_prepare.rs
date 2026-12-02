@@ -88,7 +88,7 @@ struct ToolCallPayload<'a> {
 const DEFAULT_SOURCES: &str = concat!(
     "primus_instruct,primus_reasoning,aquilax_security_reasoning,",
     "cybernative_vuln_dpo,alpaca_gpt4_indonesian,code_feedback,",
-    "hermes_func_calling,hermes_glaive_func_calling,nemotron_agentic_tool_calling"
+    "hermes_func_calling,hermes_glaive_func_calling"
 );
 
 #[derive(Parser, Debug)]
@@ -172,9 +172,9 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::Messages,
             output_file: "primus_instruct.jsonl",
-            max_rows: 10_000,
+            max_rows: 2_000,
             gated: true,
-            epochs: 1,
+            epochs: 2,
         },
         SourceSpec {
             name: "primus_reasoning",
@@ -185,7 +185,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::Messages,
             output_file: "primus_reasoning.jsonl",
-            max_rows: 10_000,
+            max_rows: 2_500,
             gated: true,
             epochs: 1,
         },
@@ -198,7 +198,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::AquilaxReasoning,
             output_file: "aquilax_security_reasoning_sft.jsonl",
-            max_rows: 18_282,
+            max_rows: 2_500,
             gated: true,
             epochs: 1,
         },
@@ -228,7 +228,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::DpoToSft,
             output_file: "cybernative_vuln_dpo_sft.jsonl",
-            max_rows: 10_000,
+            max_rows: 2_500,
             gated: false,
             epochs: 1,
         },
@@ -267,7 +267,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::ShareGptToolCalls,
             output_file: "hermes_func_calling_sft.jsonl",
-            max_rows: 10_000,
+            max_rows: 2_000,
             gated: false,
             epochs: 1,
         },
@@ -280,7 +280,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::ShareGptToolCalls,
             output_file: "hermes_glaive_func_calling_sft.jsonl",
-            max_rows: 6_000,
+            max_rows: 2_500,
             gated: false,
             epochs: 1,
         },
@@ -306,7 +306,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::Messages,
             output_file: "code_feedback_sft.jsonl",
-            max_rows: 15_000,
+            max_rows: 1_500,
             gated: false,
             epochs: 1,
         },
@@ -358,7 +358,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::Auto,
             output_file: "alpaca_gpt4_indonesian_sft.jsonl",
-            max_rows: 18_000,
+            max_rows: 2_000,
             gated: false,
             epochs: 1,
         },
@@ -791,7 +791,7 @@ fn ends_cleanly_str(s: &str) -> bool {
     s.trim_end()
         .chars()
         .last()
-        .map(|c| matches!(c, '.' | '!' | '?' | '`' | ')' | ']' | '}' | '"' | '\'' | '*' | ':' | '|' | '>'))
+        .map(|c| matches!(c, '.' | '!' | '?' | '`' | ')' | ']' | '}' | '"' | '\'' | '|' | '>'))
         .unwrap_or(false)
 }
 
@@ -1049,27 +1049,54 @@ fn sanitize_and_validate(
     for m in &mut msgs {
         if m.role == "assistant" {
             let old = std::mem::replace(&mut m.content, MsgContent::Text(String::new()));
-            m.content = normalize_assistant_thinking(old, re);
+            let norm = normalize_assistant_thinking(old, re);
+            m.content = match norm {
+                MsgContent::Parts(parts) => {
+                    let mut out: Vec<Part> = Vec::with_capacity(parts.len());
+                    for mut p in parts {
+                        if p.kind == "think" {
+                            if let Some(prev) = out.last_mut() {
+                                if prev.kind == "think" {
+                                    prev.text = format!("{}\n\n{}", prev.text.trim_end(), p.text.trim_start());
+                                    continue;
+                                }
+                            }
+                        } else if p.kind == "tool" {
+                            let trimmed = p.text.trim();
+                            if trimmed.starts_with('{') {
+                                p = parse_tool_part(trimmed)?;
+                            }
+                        }
+                        out.push(p);
+                    }
+                    MsgContent::Parts(out)
+                }
+                other => other,
+            };
         }
     }
     if !is_valid_conversation(&msgs) {
         return None;
     }
     normalize_hermes_tools_prompt(&mut msgs);
-    let has_raw_tool_xml = msgs.iter().any(|m| {
+    let has_corrupt_tool_prompt = msgs.iter().any(|m| {
         m.role == "user"
             && match &m.content {
                 MsgContent::Text(s) => {
-                    s.contains("<tools>") || s.contains("</tools>") || s.contains("<tool_call>")
+                    s.contains("<tools>")
+                        || s.contains("</tools>")
+                        || s.contains("<tool_call>")
+                        || s.matches("Available tools:").count() > 1
                 }
                 MsgContent::Parts(ps) => ps.iter().any(|p| {
                     p.text.contains("<tools>")
                         || p.text.contains("</tools>")
                         || p.text.contains("<tool_call>")
+                        || p.text.matches("Available tools:").count() > 1
                 }),
             }
     });
-    if has_raw_tool_xml {
+    if has_corrupt_tool_prompt {
         return None;
     }
     ensure_tool_schema_in_prompt(&mut msgs);
@@ -1171,10 +1198,19 @@ fn convert_dpo_to_sft(obj: &Map<String, Value>) -> Option<Vec<Message>> {
         return convert_raw_messages(arr);
     }
     let prompt = get_str(obj, &["prompt", "instruction", "question"])?;
-    let chosen = get_str(obj, &["chosen", "accepted", "response"])?;
+    let chosen_raw = get_str(obj, &["chosen", "accepted", "response"])?.trim();
+    let chosen = if chosen_raw.starts_with("```") {
+        if let Some(vuln) = get_str(obj, &["vulnerability"]) {
+            format!("Security consideration ({}):\n\n{}", vuln.trim(), chosen_raw)
+        } else {
+            chosen_raw.to_string()
+        }
+    } else {
+        chosen_raw.to_string()
+    };
     Some(vec![
         Message { role: "user".into(), content: MsgContent::Text(prompt.trim().into()) },
-        Message { role: "assistant".into(), content: MsgContent::Text(chosen.trim().into()) },
+        Message { role: "assistant".into(), content: MsgContent::Text(chosen) },
     ])
 }
 
@@ -1218,7 +1254,9 @@ fn convert_alpaca(obj: &Map<String, Value>) -> Option<Vec<Message>> {
 }
 
 fn convert_aquilax_reasoning(obj: &Map<String, Value>) -> Option<Vec<Message>> {
-    let raw = extract_messages_array(obj)?;
+    let Some(raw) = extract_messages_array(obj) else {
+        return convert_reasoning_trace(obj).or_else(|| convert_instruction_answer(obj));
+    };
     let mut out = Vec::new();
     for item in raw {
         let m = item.as_object()?;
@@ -1293,19 +1331,8 @@ fn convert_function_calling(obj: &Map<String, Value>) -> Option<Vec<Message>> {
     if let Some(Value::Array(tools)) = maybe_parse_json(obj.get("tools")) {
         let mut lines = Vec::new();
         for t in tools {
-            if let Some(to) = t.as_object() {
-                if let Some(name) = to.get("name").and_then(|v| v.as_str()) {
-                    let desc = to
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    if desc.is_empty() {
-                        lines.push(format!("- {name}"));
-                    } else {
-                        lines.push(format!("- {name}: {desc}"));
-                    }
-                }
+            if let Some(line) = format_single_tool_spec(&t) {
+                lines.push(line);
             }
         }
         if !lines.is_empty() {
@@ -1483,29 +1510,8 @@ fn format_top_level_tools(v: Option<&Value>) -> String {
     };
     let mut lines = Vec::new();
     for item in arr {
-        let Some(to) = item.as_object() else {
-            continue;
-        };
-        let fn_obj = to
-            .get("function")
-            .and_then(|f| f.as_object())
-            .unwrap_or(to);
-        let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let name = name.trim();
-        if name.is_empty() {
-            continue;
-        }
-        let desc = fn_obj
-            .get("description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        if desc.is_empty() {
-            lines.push(format!("- {name}"));
-        } else {
-            lines.push(format!("- {name}: {desc}"));
+        if let Some(line) = format_single_tool_spec(item) {
+            lines.push(line);
         }
     }
     if lines.is_empty() {
@@ -1546,13 +1552,13 @@ fn convert_openai_tool_calls(obj: &Map<String, Value>) -> Option<Vec<Message>> {
                 }
                 let mut user_text = c.to_string();
                 if out.is_empty() {
-                    if !tools_hdr.is_empty() && !user_text.contains("Available tools:") {
-                        pending_ctx.push(tools_hdr.clone());
-                    }
                     if !pending_ctx.is_empty() {
                         let prefix = pending_ctx.join("\n\n");
                         user_text = format!("{prefix}\n\n{user_text}");
                         pending_ctx.clear();
+                    }
+                    if !tools_hdr.is_empty() && !user_text.contains("Available tools:") {
+                        user_text = format!("{user_text}\n\n{tools_hdr}");
                     }
                 }
                 out.push(Message { role: "user".into(), content: MsgContent::Text(user_text) });
@@ -2471,23 +2477,22 @@ fn fetch_or_load_external_source(
     client: &Client,
     token: Option<&str>,
     spec: &SourceSpec,
-    repo_sft_dir: &Path,
+    _repo_sft_dir: &Path,
     cache_dir: &Path,
     tmp_dir: &Path,
     re: &ConvertersRegex,
 ) -> Option<(String, usize, usize, PathBuf)> {
     let t0 = Instant::now();
-    // 1. Check cache_dir or repo/data/sft first (streaming check, zero RAM retention)
-    for cand in [cache_dir.join(spec.output_file), repo_sft_dir.join(spec.output_file)] {
-        if has_valid_cached_jsonl(&cand) {
-            println!(
-                "  [CACHE] {:28} ready ({:.1}s) <- {}",
-                spec.name,
-                t0.elapsed().as_secs_f64(),
-                cand.display()
-            );
-            return Some((spec.name.to_string(), spec.epochs, spec.max_rows, cand));
-        }
+    // 1. Check versioned cache_dir only (never reuse stale unversioned cache or legacy repo files)
+    let cand = cache_dir.join(spec.output_file);
+    if has_valid_cached_jsonl(&cand) {
+        println!(
+            "  [CACHE] {:28} ready ({:.1}s) <- {}",
+            spec.name,
+            t0.elapsed().as_secs_f64(),
+            cand.display()
+        );
+        return Some((spec.name.to_string(), spec.epochs, spec.max_rows, cand));
     }
 
     if spec.gated && token.is_none() {
@@ -2983,6 +2988,9 @@ fn main() -> Result<()> {
     let re = Arc::new(ConvertersRegex::new());
     let repo_sft_dir = args.repo_dir.join("data").join("sft");
 
+    let v5_cache_dir = args.cache_dir.join("v5");
+    fs::create_dir_all(&v5_cache_dir)?;
+
     // Phase 1: Parallel download/cache of external HF sources (returns file paths only; low RAM!)
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(args.workers.max(1))
@@ -2998,7 +3006,7 @@ fn main() -> Result<()> {
                     token.as_deref(),
                     spec,
                     &repo_sft_dir,
-                    &args.cache_dir,
+                    &v5_cache_dir,
                     &tmp_dl_dir,
                     &re,
                 );
@@ -3011,31 +3019,30 @@ fn main() -> Result<()> {
 
     // Build Phase 2 source list:
     // (name, epochs, path, apply_char_cap, require_clean_ending, filter_agentic, max_rows)
-    let mut local_specs: Vec<(&str, usize, bool, bool)> = vec![
-        ("identity_conversations.jsonl", 2, false, false),
-        ("identity_conversations_en.jsonl", 2, false, false),
-        ("rules.jsonl", 1, false, false),
-        ("cyber_defensive_conversations.jsonl", 1, false, false),
-        ("cyber_defensive_conversations_en.jsonl", 1, false, false),
-        ("cloud_security_sft.jsonl", 2, false, false),
-        ("cloud_security_sft_en.jsonl", 2, false, false),
-        ("tool_oriented_cyber_sft.jsonl", 2, false, false),
-        ("gemini_teacher_conversations.jsonl", 2, true, false),
-        ("technical_indonesian_sft.jsonl", 2, true, false),
-        ("instruction_following_conversations_en.jsonl", 2, false, false),
-        ("tool_calling_conversations_en.jsonl", 2, false, false),
-        ("real_agentic_tool_calling_sft.jsonl", 2, false, false),
-        ("agentic_coding_sft.jsonl", 1, false, true),
-        ("offensive_agentic_lab_sft.jsonl", 1, false, false),
+    // Clean SFT v5: removed poisoned files (agentic_coding_sft, gemini_teacher, tool_oriented_cyber,
+    // misnamed tool_calling_conversations_en) and added high-signal bilingual mesosfer_cyber_core_v5.
+    let mut local_specs: Vec<(&str, usize, bool, bool, Option<usize>)> = vec![
+        ("identity_conversations.jsonl", 2, true, false, None),
+        ("identity_conversations_en.jsonl", 2, true, false, None),
+        ("rules.jsonl", 1, true, false, None),
+        ("cyber_defensive_conversations.jsonl", 1, true, false, None),
+        ("cyber_defensive_conversations_en.jsonl", 1, true, false, None),
+        ("cloud_security_sft.jsonl", 2, true, false, None),
+        ("cloud_security_sft_en.jsonl", 2, true, false, None),
+        ("technical_indonesian_sft.jsonl", 2, true, false, None),
+        ("mesosfer_cyber_core_v5.jsonl", 3, true, false, None),
+        ("instruction_following_conversations_en.jsonl", 1, true, false, Some(1_000)),
+        ("real_agentic_tool_calling_sft.jsonl", 2, false, false, None),
+        ("offensive_agentic_lab_sft.jsonl", 1, false, false, Some(500)),
     ];
     let has_ext_alpaca = selected_specs.iter().any(|s| s.name == "alpaca_indonesian");
     if args.include_alpaca_id && !has_ext_alpaca {
-        local_specs.push(("alpaca_indonesian_sft.jsonl", 1, false, false));
+        local_specs.push(("alpaca_indonesian_sft.jsonl", 1, false, false, None));
     }
 
     let mut phase2_sources: Vec<(String, usize, PathBuf, bool, bool, bool, Option<usize>)> =
         Vec::new();
-    for (fname, epochs, require_clean_ending, filter_agentic) in local_specs {
+    for (fname, epochs, require_clean_ending, filter_agentic, max_rows) in local_specs {
         let p = repo_sft_dir.join(fname);
         if p.is_file() {
             // Local curated repo files bypass the 28K char cap (exact token len <= max_seq_len + 1 applies)
@@ -3046,7 +3053,7 @@ fn main() -> Result<()> {
                 false,
                 require_clean_ending,
                 filter_agentic,
-                None,
+                max_rows,
             ));
         }
     }
@@ -3088,12 +3095,21 @@ fn main() -> Result<()> {
             .collect();
         drop(convs);
         total_dropped += raw_len.saturating_sub(encoded.len());
+        let src_toks: usize = encoded.iter().map(|d| d.len()).sum();
+        let src_sups: usize = encoded
+            .iter()
+            .map(|d| d.iter().filter(|&&t| (t & SFT_UNSUP_BIT) == 0).count())
+            .sum();
+        let eff_toks = src_toks * epochs;
+        let sup_pct = 100.0 * (src_sups as f64) / (src_toks.max(1) as f64);
         println!(
-            "  [TOK]   {:44} {:7}/{:<7} convs x{}",
+            "  [TOK]   {:44} {:7}/{:<7} convs x{} | eff_tok={:9} ({:4.1}% sup)",
             name,
             encoded.len(),
             raw_len,
-            epochs
+            epochs,
+            eff_toks,
+            sup_pct,
         );
         let base_id = train_arena.docs.len();
         for doc in &encoded {
@@ -3890,5 +3906,69 @@ mod tests {
             Message { role: "assistant".into(), content: MsgContent::Text("Checking port 22.".into()) },
         ];
         assert!(sanitize_and_validate(bad_tools_conv, &re, false).is_none());
+    }
+
+    #[test]
+    fn test_v5_hygiene_guards_and_cyber_core_dataset() {
+        let re = ConvertersRegex::new();
+
+        // 1. All 420 curated rows of mesosfer_cyber_core_v5.jsonl load cleanly with require_clean_ending=true
+        let v5_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/sft/mesosfer_cyber_core_v5.jsonl");
+        let v5_convs = load_jsonl_conversations(&v5_path, &re, false, true, false, None)
+            .expect("load mesosfer_cyber_core_v5.jsonl");
+        assert_eq!(v5_convs.len(), 420);
+
+        // 2. Reversed JSON tool key order gets canonicalized & adjacent think parts merge cleanly
+        let messy = vec![
+            Message { role: "user".into(), content: MsgContent::Text("Check ports on 10.24.8.12.".into()) },
+            Message {
+                role: "assistant".into(),
+                content: MsgContent::Parts(vec![
+                    Part { kind: "think".into(), text: "Step 1.".into() },
+                    Part { kind: "think".into(), text: "Step 2.".into() },
+                    Part { kind: "tool".into(), text: r#"{"arguments":{"target":"10.24.8.12"},"name":"nmap_scan"}"#.into() },
+                ]),
+            },
+        ];
+        let cleaned = sanitize_and_validate(messy, &re, false).unwrap();
+        if let MsgContent::Parts(ps) = &cleaned[1].content {
+            assert_eq!(ps.len(), 2);
+            assert_eq!(ps[0].kind, "think");
+            assert_eq!(ps[0].text, "Step 1.\n\nStep 2.");
+            assert_eq!(ps[1].kind, "tool");
+            assert!(ps[1].text.starts_with(r#"{"name":"nmap_scan","arguments":"#));
+        } else {
+            panic!("Expected multipart content");
+        }
+
+        // 3. Double Available tools: prompt must be rejected
+        let dup_tools = vec![
+            Message {
+                role: "user".into(),
+                content: MsgContent::Text("Scan host.\n\nAvailable tools:\n- a\n\nAvailable tools:\n- b".into()),
+            },
+            Message { role: "assistant".into(), content: MsgContent::Text("Done.".into()) },
+        ];
+        assert!(sanitize_and_validate(dup_tools, &re, false).is_none());
+
+        // 4. OpenAI tool_calls appends Available tools: AFTER user query with (arguments: ...)
+        let row_oai = json!({
+            "tools": [{"function": {"name": "nmap_scan", "description": "Scan ports", "parameters": {"type": "object", "properties": {"target": {"type": "string"}}}}}],
+            "messages": [
+                {"role": "user", "content": "Check 10.24.8.12"},
+                {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "nmap_scan", "arguments": "{\"target\":\"10.24.8.12\"}"}}]}
+            ]
+        });
+        let m_oai = convert_row(&row_oai, Fmt::OpenAiToolCalls, &re).unwrap();
+        assert_eq!(
+            m_oai[0].content,
+            MsgContent::Text("Check 10.24.8.12\n\nAvailable tools:\n- nmap_scan: Scan ports (arguments: target)".into())
+        );
+
+        // 5. Truncated markdown headers ending in * or : must fail ends_cleanly_str
+        assert!(!ends_cleanly_str("**4. Contoh Implementasi**"));
+        assert!(!ends_cleanly_str("Berikut contohnya:"));
+        assert!(ends_cleanly_str("Gunakan Content-Security-Policy."));
     }
 }

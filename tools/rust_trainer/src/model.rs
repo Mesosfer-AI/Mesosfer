@@ -351,6 +351,7 @@ pub struct OptimHyperparams {
     pub matrix_lr: f32,
     pub weight_decay: f32,
     pub batch_lr_scale: f32,
+    pub sft_mode: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -519,6 +520,17 @@ impl GptModel {
         let v_pad = cfg.vocab_pad;
         let dmodel_lr_scale = ((c as f32) / 768.0).powf(-0.5);
 
+        let zero_adamw_wd = hp.sft_mode || hp.weight_decay == 0.0;
+        let wd_lm = if zero_adamw_wd { 0.0 } else { 0.01 };
+        let wd_wte = if zero_adamw_wd { 0.0 } else { 0.001 };
+        let wd_ve = if zero_adamw_wd { 0.0 } else { 0.01 };
+        let wd_resid = if zero_adamw_wd { 0.0 } else { 0.05 };
+        let smear_lr = if hp.sft_mode {
+            hp.scalar_lr * hp.batch_lr_scale
+        } else {
+            0.2
+        };
+
         let mut adamw_groups = Vec::new();
         let lm_head_idx = adamw_groups.len();
         adamw_groups.push(AdamWGroup::new_dense(
@@ -529,7 +541,7 @@ impl GptModel {
             0.8,
             0.96,
             1e-10,
-            0.01,
+            wd_lm,
             stream,
         ));
         let wte_idx = adamw_groups.len();
@@ -541,7 +553,7 @@ impl GptModel {
             0.8,
             0.995,
             1e-10,
-            0.001,
+            wd_wte,
             stream,
         ));
 
@@ -557,7 +569,7 @@ impl GptModel {
                     0.8,
                     0.995,
                     1e-10,
-                    0.01,
+                    wd_ve,
                     stream,
                 ));
                 ve_adamw_per_layer[i] = Some(gidx);
@@ -573,7 +585,7 @@ impl GptModel {
             0.8,
             0.95,
             1e-10,
-            0.05,
+            wd_resid,
             stream,
         ));
         let x0_idx = adamw_groups.len();
@@ -594,7 +606,7 @@ impl GptModel {
             "smear_backout",
             26,
             false,
-            0.2,
+            smear_lr,
             0.8,
             0.95,
             1e-10,
@@ -962,6 +974,7 @@ impl GptModel {
                 self.opt.adamw_groups[self.smear_idx].params_f32.as_ptr(),
                 self.smear_lambda_host,
                 self.ws.smear_sig.as_mut_ptr(),
+                doc_ptr,
                 b as c_int,
                 t as c_int,
                 c as c_int,
@@ -1577,6 +1590,7 @@ impl GptModel {
                 sm_w,
                 self.smear_lambda_host,
                 self.ws.smear_sig.as_ptr(),
+                doc_ptr,
                 self.ws.dx_norm.as_mut_ptr(),
                 sm_dw,
                 sm_dw.add(24),
@@ -1667,6 +1681,7 @@ impl GptModel {
                 self.opt.adamw_groups[self.smear_idx].params_f32.as_ptr(),
                 self.smear_lambda_host,
                 self.ws.smear_sig.as_mut_ptr(),
+                doc_ptr,
                 b as c_int, t as c_int, c as c_int, stream.raw,
             );
         }
