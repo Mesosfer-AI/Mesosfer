@@ -86,7 +86,7 @@ struct ToolCallPayload<'a> {
 }
 
 const DEFAULT_SOURCES: &str = concat!(
-    "primus_instruct,primus_reasoning,aquilax_security_reasoning,",
+    "primus_instruct,primus_reasoning,",
     "cybernative_vuln_dpo,alpaca_gpt4_indonesian,code_feedback,",
     "hermes_func_calling,hermes_glaive_func_calling"
 );
@@ -306,7 +306,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::Messages,
             output_file: "code_feedback_sft.jsonl",
-            max_rows: 7_500,
+            max_rows: 10_000,
             gated: false,
             epochs: 1,
         },
@@ -358,7 +358,7 @@ fn source_registry() -> Vec<SourceSpec> {
             data_files: &[],
             fmt: Fmt::Auto,
             output_file: "alpaca_gpt4_indonesian_sft.jsonl",
-            max_rows: 7_500,
+            max_rows: 8_000,
             gated: false,
             epochs: 1,
         },
@@ -1201,7 +1201,7 @@ fn convert_dpo_to_sft(obj: &Map<String, Value>) -> Option<Vec<Message>> {
     let chosen_raw = get_str(obj, &["chosen", "accepted", "response"])?.trim();
     let chosen = if chosen_raw.starts_with("```") {
         if let Some(vuln) = get_str(obj, &["vulnerability"]) {
-            format!("Security consideration ({}):\n\n{}", vuln.trim(), chosen_raw)
+            format!("{}\n\n{}", vuln.trim(), chosen_raw)
         } else {
             chosen_raw.to_string()
         }
@@ -2505,12 +2505,12 @@ fn fetch_or_load_external_source(
     spec: &SourceSpec,
     _repo_sft_dir: &Path,
     cache_dir: &Path,
-    prev_v5_cache_dir: &Path,
+    prev_cache_dir: &Path,
     tmp_dir: &Path,
     re: &ConvertersRegex,
 ) -> Option<(String, usize, usize, PathBuf)> {
     let t0 = Instant::now();
-    // 1. Check versioned v6 cache_dir first (never reuse stale unversioned cache or legacy repo files)
+    // 1. Check versioned v7 cache_dir first (never reuse stale unversioned cache or legacy repo files)
     let cand = cache_dir.join(spec.output_file);
     if has_valid_cached_jsonl(&cand) {
         println!(
@@ -2522,25 +2522,28 @@ fn fetch_or_load_external_source(
         return Some((spec.name.to_string(), spec.epochs, spec.max_rows, cand));
     }
 
-    // 1b. Smart migration from clean v5 cache only if v5 already has >= spec.max_rows
-    //     (or completely exhausted small upstream splits primus_instruct / primus_reasoning < 1,900 rows)
-    let v5_cand = prev_v5_cache_dir.join(spec.output_file);
-    let v5_lines = count_valid_jsonl_lines(&v5_cand);
-    let can_reuse_v5 = v5_lines >= spec.max_rows
+    // 1b. Smart migration from clean v6 cache when unchanged & sufficient (re-convert cybernative_vuln_dpo fresh)
+    let prev_cand = prev_cache_dir.join(spec.output_file);
+    let prev_lines = if spec.name == "cybernative_vuln_dpo" {
+        0
+    } else {
+        count_valid_jsonl_lines(&prev_cand)
+    };
+    let can_reuse_prev = prev_lines >= spec.max_rows
         || ((spec.name == "primus_instruct" || spec.name == "primus_reasoning")
-            && v5_lines > 0
-            && v5_lines < 1_900);
-    if can_reuse_v5 {
+            && prev_lines > 0
+            && prev_lines < 1_900);
+    if can_reuse_prev {
         let tmp_dst = cache_dir.join(format!("{}.tmp", spec.output_file));
-        if fs::copy(&v5_cand, &tmp_dst).is_ok() {
+        if fs::copy(&prev_cand, &tmp_dst).is_ok() {
             if fs::rename(&tmp_dst, &cand).is_err() {
                 let _ = fs::copy(&tmp_dst, &cand);
                 let _ = fs::remove_file(&tmp_dst);
             }
             println!(
-                "  [CACHE] {:28} migrated {} rows from v5 ({:.1}s) -> {}",
+                "  [CACHE] {:28} migrated {} rows from v6 ({:.1}s) -> {}",
                 spec.name,
-                v5_lines,
+                prev_lines,
                 t0.elapsed().as_secs_f64(),
                 cand.display()
             );
@@ -3041,9 +3044,9 @@ fn main() -> Result<()> {
     let re = Arc::new(ConvertersRegex::new());
     let repo_sft_dir = args.repo_dir.join("data").join("sft");
 
-    let v5_cache_dir = args.cache_dir.join("v5");
     let v6_cache_dir = args.cache_dir.join("v6");
-    fs::create_dir_all(&v6_cache_dir)?;
+    let v7_cache_dir = args.cache_dir.join("v7");
+    fs::create_dir_all(&v7_cache_dir)?;
 
     // Phase 1: Parallel download/cache of external HF sources (returns file paths only; low RAM!)
     let pool = rayon::ThreadPoolBuilder::new()
@@ -3060,8 +3063,8 @@ fn main() -> Result<()> {
                     token.as_deref(),
                     spec,
                     &repo_sft_dir,
+                    &v7_cache_dir,
                     &v6_cache_dir,
-                    &v5_cache_dir,
                     &tmp_dl_dir,
                     &re,
                 );
@@ -3074,18 +3077,18 @@ fn main() -> Result<()> {
 
     // Build Phase 2 source list:
     // (name, epochs, path, apply_char_cap, require_clean_ending, filter_agentic, max_rows)
-    // Clean SFT v6: zero-clone mesosfer_cyber_core_v5 (198 rows x2) + balanced natural-prose volume
-    // so 2 outer epochs reach full trunk convergence (~900-1050 steps) without template regurgitation.
+    // Clean SFT v7: dropped synthetic AquilaX slop, kept rules.jsonl at 1x, and reinforced
+    // 220 100%-unique zero-clone rows in mesosfer_cyber_core_v5.jsonl at 3x.
     let mut local_specs: Vec<(&str, usize, bool, bool, Option<usize>)> = vec![
         ("identity_conversations.jsonl", 3, true, false, None),
         ("identity_conversations_en.jsonl", 3, true, false, None),
-        ("rules.jsonl", 2, true, false, None),
+        ("rules.jsonl", 1, true, false, None),
         ("cyber_defensive_conversations.jsonl", 2, true, false, None),
         ("cyber_defensive_conversations_en.jsonl", 2, true, false, None),
         ("cloud_security_sft.jsonl", 2, true, false, None),
         ("cloud_security_sft_en.jsonl", 2, true, false, None),
         ("technical_indonesian_sft.jsonl", 2, true, false, None),
-        ("mesosfer_cyber_core_v5.jsonl", 2, true, false, None),
+        ("mesosfer_cyber_core_v5.jsonl", 3, true, false, None),
         ("instruction_following_conversations_en.jsonl", 1, true, false, Some(3_000)),
         ("real_agentic_tool_calling_sft.jsonl", 2, false, false, None),
         ("offensive_agentic_lab_sft.jsonl", 1, false, false, Some(600)),
@@ -3967,12 +3970,12 @@ mod tests {
     fn test_v5_hygiene_guards_and_cyber_core_dataset() {
         let re = ConvertersRegex::new();
 
-        // 1. All 198 curated zero-clone rows of mesosfer_cyber_core_v5.jsonl load cleanly with require_clean_ending=true
+        // 1. All 220 curated zero-clone rows of mesosfer_cyber_core_v5.jsonl load cleanly with require_clean_ending=true
         let v5_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../data/sft/mesosfer_cyber_core_v5.jsonl");
         let v5_convs = load_jsonl_conversations(&v5_path, &re, false, true, false, None)
             .expect("load mesosfer_cyber_core_v5.jsonl");
-        assert_eq!(v5_convs.len(), 198);
+        assert_eq!(v5_convs.len(), 220);
 
         // 2. Reversed JSON tool key order gets canonicalized & adjacent think parts merge cleanly
         let messy = vec![
