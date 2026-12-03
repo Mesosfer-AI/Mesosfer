@@ -61,30 +61,28 @@ BASE_DIR = "/content/mesosfer_base"
 WORK_DIR = "/content/mesosfer_research"
 DRV_ROOT = "/content/drive/MyDrive/mesosfer"
 
-# KEBIJAKAN ZERO-DELETE DI DRIVE (5 TB): semua model lama & semua checkpoint CPT disimpan permanen di Drive!
-CPT_TAG = "chinchilla_15b_cpt_d12"
+# KEBIJAKAN ZERO-DELETE DI DRIVE (5 TB): semua model lama & semua checkpoint baru disimpan permanen di Drive!
+CPT_TAG = "chinchilla_12b_clean_d12"
 DRV_BASE_3B_STEP = f"{DRV_ROOT}/base_checkpoints/chinchilla_3b_v3_fp8/step_046080"
 DRV_PRETOK_3B = f"{DRV_ROOT}/pretok_chinchilla_3b"
 DRV_PARQUET_14B = f"{DRV_ROOT}/base_data_cybersecurity"
 DRV_BOOST_PQ = f"{DRV_ROOT}/base_data_cpt_boost"
 DRV_UNSEEN_FALLBACK_PQ = f"{DRV_ROOT}/base_data_cpt_unseen"
 
-LOC_BASE_3B_RO = f"{WORK_DIR}/ckpt_init_base_3b_ro/step_046080"
 LOC_BOOST_PQ = f"{WORK_DIR}/cpt_boost_parquet"
 LOC_PRETOK_CPT = f"{WORK_DIR}/pretok_cpt_d12_full"
 DRV_PRETOK_CPT = f"{DRV_ROOT}/pretok_cpt_d12_full"
 
-LOC_CPT_CKPT = f"{WORK_DIR}/ckpt_cpt_d12"
+LOC_CPT_CKPT = f"{WORK_DIR}/ckpt_clean_d12"
 DRV_CPT_CKPT = f"{DRV_ROOT}/base_checkpoints/{CPT_TAG}"
 LOC_PT_EXPORT = f"{BASE_DIR}/base_pt_checkpoints/{CPT_TAG}"
 DRV_PT_EXPORT = f"{DRV_ROOT}/base_pt_checkpoints/{CPT_TAG}"
 
-CPT_LOG = f"{WORK_DIR}/rust_cpt_d12.log"
-CPT_PLAN_DRV = f"{DRV_CPT_CKPT}/_CPT_PLAN.json"
+CPT_LOG = f"{WORK_DIR}/rust_clean_d12.log"
+CPT_PLAN_DRV = f"{DRV_CPT_CKPT}/_CLEAN_PLAN.json"
 
 assert os.path.isfile(f"{DRV_BASE_3B_STEP}/weights.bin"), f"Missing {DRV_BASE_3B_STEP}/weights.bin!"
 assert os.path.isfile(f"{DRV_BASE_3B_STEP}/optim.bin"), f"Missing {DRV_BASE_3B_STEP}/optim.bin!"
-assert os.path.isfile(f"{DRV_PRETOK_3B}/val_shard.tok.bin"), f"Missing {DRV_PRETOK_3B}/val_shard.tok.bin!"
 assert os.path.isfile(f"{DRV_ROOT}/tokenizer/tokenizer.pkl"), "Missing tokenizer.pkl on Drive!"
 
 def snapshot_base_3b():
@@ -97,7 +95,7 @@ BASE_3B_SNAPSHOT = snapshot_base_3b()
 print("[GUARD] Base 3B step_046080 read-only snapshot captured (zero-delete 5TB Drive policy active).", flush=True)
 
 for d in (
-    WORK_DIR, BASE_DIR, LOC_BASE_3B_RO, LOC_BOOST_PQ, LOC_PRETOK_CPT, LOC_CPT_CKPT, LOC_PT_EXPORT,
+    WORK_DIR, BASE_DIR, LOC_BOOST_PQ, LOC_PRETOK_CPT, LOC_CPT_CKPT, LOC_PT_EXPORT,
     DRV_BOOST_PQ, DRV_PRETOK_CPT, DRV_CPT_CKPT, DRV_PT_EXPORT,
 ):
     os.makedirs(d, exist_ok=True)
@@ -134,13 +132,21 @@ def verify_tok_pair(bin_path: str, idx_path: str) -> tuple:
     except Exception:
         return False, 0, 0
 
-already_running = bool(subprocess.getoutput("pgrep -f '[r]un_rust_cpt_bg.py|[m]esosfer_train.*pretok_cpt_d12_full'").strip())
+already_running = bool(subprocess.getoutput("pgrep -f '[r]un_rust_clean_d12_bg.py|[m]esosfer_train.*ckpt_clean_d12'").strip())
 
 if not already_running:
-    # Bersihkan sisa proses pretokenize / RAM-disk dari run yang sempat terputus (aman, tidak menyentuh Drive)
+    # Hentikan proses CPT lama (mismatch tokenizer step_046080) jika masih berjalan agar VRAM L4 bersih
+    if subprocess.getoutput("pgrep -f '[r]un_rust_cpt_bg.py|[m]esosfer_train.*ckpt_cpt_d12'").strip():
+        print("[SWITCH] Menghentikan proses CPT lama (mismatch tokenizer step_046080) & membebaskan VRAM L4...", flush=True)
+        subprocess.run(["pkill", "-f", "[r]un_rust_cpt_bg.py"], check=False)
+        subprocess.run(["pkill", "-f", "[m]esosfer_train.*ckpt_cpt_d12"], check=False)
+        time.sleep(3)
+    # Bersihkan sisa proses pretokenize / scratch lokal (aman, TIDAK pernah menyentuh Google Drive)
     subprocess.run(["pkill", "-f", "[p]retokenize|[s]ync_pretok_bg.py"], check=False)
     if os.path.isdir("/dev/shm/mesosfer_pq_stage"):
         shutil.rmtree("/dev/shm/mesosfer_pq_stage", ignore_errors=True)
+    if os.path.isdir(f"{WORK_DIR}/ckpt_init_base_3b_ro"):
+        shutil.rmtree(f"{WORK_DIR}/ckpt_init_base_3b_ro", ignore_errors=True)
 
     # 1. Sync repo experiment/nvidia-l4
     if not os.path.isdir(f"{REPO_DIR}/.git"):
@@ -191,14 +197,22 @@ if not already_running:
 
     ensure_binary(
         BIN_FAST_PREP,
-        [f"{BIN_CACHE}/fast_prepare", f"{DRV_ROOT}/bin/sm89_8728998_cu{cuda_ver}/fast_prepare"],
+        [
+            f"{BIN_CACHE}/fast_prepare",
+            f"{DRV_ROOT}/bin/sm89_e2e3294_cu{cuda_ver}/fast_prepare",
+            f"{DRV_ROOT}/bin/sm89_8728998_cu{cuda_ver}/fast_prepare",
+        ],
         "tools/fast_prepare/Cargo.toml",
         "fast_prepare",
         run_tests=True,
     )
     ensure_binary(
         BIN_PRETOK,
-        [f"{BIN_CACHE}/pretokenize", f"{DRV_ROOT}/bin/sm89_8728998_cu{cuda_ver}/pretokenize"],
+        [
+            f"{BIN_CACHE}/pretokenize",
+            f"{DRV_ROOT}/bin/sm89_e2e3294_cu{cuda_ver}/pretokenize",
+            f"{DRV_ROOT}/bin/sm89_8728998_cu{cuda_ver}/pretokenize",
+        ],
         "tools/fast_dataloader/Cargo.toml",
         "pretokenize",
         run_tests=False,
@@ -207,6 +221,7 @@ if not already_running:
         BIN_TRAIN,
         [
             f"{BIN_CACHE}/mesosfer_train",
+            f"{DRV_ROOT}/bin/sm89_e2e3294_cu{cuda_ver}/mesosfer_train",
             f"{DRV_ROOT}/bin/sm89_8728998_cu{cuda_ver}/mesosfer_train",
             f"{DRV_ROOT}/bin/sm89_b3c970a_cu{cuda_ver}/mesosfer_train",
             f"{DRV_ROOT}/bin/sm89_2265ae7_cu{cuda_ver}/mesosfer_train",
@@ -390,23 +405,45 @@ print(f"BOS_ID={{bos_id}} VOCAB={{len(ranks)+len(specials)}} TB_LEN={{tb.numel()
                 os.replace(f"{drv_i}.tmp", drv_i)
             os.sync()
 
-    # Copy exact val_shard.tok.bin/.tok.idx 1:1 dari pretok_chinchilla_3b (apple-to-apple val_bpb vs 0.912762 @ 4K & 0.991779 @ 8K!)
-    for ext in (".tok.bin", ".tok.idx"):
-        src_v = f"{DRV_PRETOK_3B}/val_shard{ext}"
-        loc_v = f"{LOC_PRETOK_CPT}/val_shard{ext}"
-        drv_v = f"{DRV_PRETOK_CPT}/val_shard{ext}"
-        if not (os.path.isfile(loc_v) and os.path.getsize(loc_v) == os.path.getsize(src_v)):
-            subprocess.run(["timeout", "180", "cp", "-f", src_v, f"{loc_v}.tmp"], check=True)
-            os.replace(f"{loc_v}.tmp", loc_v)
-        if not (os.path.isfile(drv_v) and os.path.getsize(drv_v) == os.path.getsize(src_v)):
-            subprocess.run(["timeout", "180", "cp", "-f", src_v, f"{drv_v}.tmp"], check=True)
-            os.replace(f"{drv_v}.tmp", drv_v)
-    assert verify_tok_pair(f"{LOC_PRETOK_CPT}/val_shard.tok.bin", f"{LOC_PRETOK_CPT}/val_shard.tok.idx")[0]
+    # Pretokenize val_shard.parquet memakai NCTK_BLOB (Drive/tokenizer/tokenizer.pkl) agar 100% seragam dengan ~190 train shard & SFT!
+    val_marker = f"{DRV_PRETOK_CPT}/_VAL_SHARD_BILINGUAL_V2.json"
+    loc_vb, loc_vi = f"{LOC_PRETOK_CPT}/val_shard.tok.bin", f"{LOC_PRETOK_CPT}/val_shard.tok.idx"
+    drv_vb, drv_vi = f"{DRV_PRETOK_CPT}/val_shard.tok.bin", f"{DRV_PRETOK_CPT}/val_shard.tok.idx"
+    if not os.path.isfile(val_marker) or not verify_tok_pair(drv_vb, drv_vi)[0]:
+        val_pq = f"{DRV_PARQUET_14B}/val_shard.parquet"
+        assert os.path.isfile(val_pq), f"Missing {val_pq}!"
+        val_flist = f"{WORK_DIR}/val_pretok_list.txt"
+        with open(val_flist, "w", encoding="utf-8") as f:
+            f.write(val_pq + "\n")
+        print("[VAL FIX] Pretokenizing val_shard.parquet with bilingual 96K tokenizer (~15s)...", flush=True)
+        run_stream([
+            BIN_PRETOK,
+            "--file-list", val_flist,
+            "--output-dir", LOC_PRETOK_CPT,
+            "--tok-blob", NCTK_BLOB,
+            "--threads", "4",
+        ])
+        ok_v, v_docs, v_toks = verify_tok_pair(loc_vb, loc_vi)
+        assert ok_v, "Pretokenized val_shard corrupt!"
+        for sf, df in ((loc_vb, drv_vb), (loc_vi, drv_vi)):
+            subprocess.run(["timeout", "180", "cp", "-f", sf, f"{df}.tmp"], check=True)
+            os.replace(f"{df}.tmp", df)
+        tmp_vm = f"{val_marker}.tmp"
+        json.dump({"created_at": datetime.now(timezone.utc).isoformat(), "val_docs": v_docs, "val_tokens": v_toks}, open(tmp_vm, "w"), indent=2)
+        os.replace(tmp_vm, val_marker)
+        os.sync()
+        print(f"[VAL FIX] Done! Clean bilingual val_shard ready: docs={v_docs}, tokens={v_toks}", flush=True)
+    else:
+        for sf, lf in ((drv_vb, loc_vb), (drv_vi, loc_vi)):
+            if not (os.path.isfile(lf) and os.path.getsize(lf) == os.path.getsize(sf)):
+                subprocess.run(["timeout", "180", "cp", "-f", sf, f"{lf}.tmp"], check=True)
+                os.replace(f"{lf}.tmp", lf)
+        assert verify_tok_pair(loc_vb, loc_vi)[0]
 
-    # 7. Hitung / load horizon deterministik _CPT_PLAN.json (dibekukan sekali di Drive agar semua sesi resume konsisten 100%)
+    # 7. Hitung / load horizon deterministik _CLEAN_PLAN.json (dibekukan sekali di Drive agar semua sesi resume konsisten 100%)
     if os.path.isfile(CPT_PLAN_DRV):
         cpt_plan = json.load(open(CPT_PLAN_DRV, "r", encoding="utf-8"))
-        print(f"[PLAN] Loaded frozen CPT plan from Drive: {cpt_plan}", flush=True)
+        print(f"[PLAN] Loaded frozen clean pretrain plan from Drive: {cpt_plan}", flush=True)
     else:
         total_train_toks = 0
         total_train_docs = 0
@@ -427,7 +464,7 @@ print(f"BOS_ID={{bos_id}} VOCAB={{len(ranks)+len(specials)}} TB_LEN={{tb.numel()
         cpt_plan = {
             "created_at": datetime.now(timezone.utc).isoformat(),
             "cpt_tag": CPT_TAG,
-            "init_from": "chinchilla_3b_v3_fp8/step_046080",
+            "init_from": "clean_scratch_unified_bilingual_96k",
             "train_shards": n_train_shards,
             "train_docs": total_train_docs,
             "train_tokens_available": total_train_toks,
@@ -436,11 +473,11 @@ print(f"BOS_ID={{bos_id}} VOCAB={{len(ranks)+len(specials)}} TB_LEN={{tb.numel()
             "stage1_steps": stage1_steps,
             "stage2_steps": stage2_steps,
             "cpt_tokens_planned": total_cpt_steps * 65536,
-            "init_lr_frac": 0.35,
-            "warmup_steps": 600,
-            "warmdown_ratio": 0.35,
+            "init_lr_frac": 1.0,
+            "warmup_steps": 400,
+            "warmdown_ratio": 0.50,
             "final_lr_frac": 0.05,
-            "weight_decay": 0.20,
+            "weight_decay": 0.28,
             "save_every": 1000,
             "eval_every": 1000,
         }
@@ -448,9 +485,9 @@ print(f"BOS_ID={{bos_id}} VOCAB={{len(ranks)+len(specials)}} TB_LEN={{tb.numel()
         json.dump(cpt_plan, open(tmp_p, "w", encoding="utf-8"), indent=2)
         os.replace(tmp_p, CPT_PLAN_DRV)
         os.sync()
-        print(f"[PLAN] Created & froze CPT plan on Drive: {cpt_plan}", flush=True)
+        print(f"[PLAN] Created & froze clean pretrain plan on Drive: {cpt_plan}", flush=True)
 
-    # 8. Deteksi checkpoint CPT terbaru (lokal & Drive) untuk auto-resume tanpa kehilangan step
+    # 8. Deteksi checkpoint terbaru (lokal & Drive) untuk auto-resume tanpa kehilangan step
     def find_highest_valid_step(root_dir: str):
         best_step = -1
         best_name = None
@@ -469,7 +506,7 @@ print(f"BOS_ID={{bos_id}} VOCAB={{len(ranks)+len(specials)}} TB_LEN={{tb.numel()
     loc_step, loc_sname = find_highest_valid_step(LOC_CPT_CKPT)
     drv_step, drv_sname = find_highest_valid_step(DRV_CPT_CKPT)
     if drv_step > loc_step and drv_sname:
-        print(f"[RESUME] Restoring latest CPT checkpoint {drv_sname} (step={drv_step}) from Drive -> local SSD...", flush=True)
+        print(f"[RESUME] Restoring latest checkpoint {drv_sname} (step={drv_step}) from Drive -> local SSD...", flush=True)
         os.makedirs(f"{LOC_CPT_CKPT}/{drv_sname}", exist_ok=True)
         for fn in ("weights.bin", "optim.bin", "loader.bin", "meta.txt"):
             sf = f"{DRV_CPT_CKPT}/{drv_sname}/{fn}"
@@ -480,18 +517,12 @@ print(f"BOS_ID={{bos_id}} VOCAB={{len(ranks)+len(specials)}} TB_LEN={{tb.numel()
         loc_step, loc_sname = drv_step, drv_sname
 
     if loc_step < 0:
-        # Fresh start CPT: stage salinan READ-ONLY base step_046080 (Drive base 3B tidak pernah disentuh!)
-        for fn in ("weights.bin", "optim.bin", "meta.txt"):
-            dst = f"{LOC_BASE_3B_RO}/{fn}"
-            if not (os.path.isfile(dst) and os.path.getsize(dst) > 0):
-                print(f"[BASE 3B READ-ONLY] Staging {fn} from chinchilla_3b_v3_fp8/step_046080...", flush=True)
-                subprocess.run(["timeout", "300", "cp", "-f", f"{DRV_BASE_3B_STEP}/{fn}", dst], check=True)
-        print("[CPT] Starting FRESH Continual Pre-Training from chinchilla_3b_v3_fp8/step_046080!", flush=True)
+        print("[CLEAN PRETRAIN] Starting clean unified-tokenizer pure-BF16 d12 pretraining (1.0x full LR, 0% tokenizer mismatch)!", flush=True)
     else:
-        print(f"[CPT] Auto-resuming Continual Pre-Training from {loc_sname} (step {loc_step}/{cpt_plan['total_cpt_steps']})!", flush=True)
+        print(f"[CLEAN PRETRAIN] Auto-resuming from {loc_sname} (step {loc_step}/{cpt_plan['total_cpt_steps']})!", flush=True)
 
     # 9. Launch background runner (otomatis jalankan Stage 1 4K -> Stage 2 8K + sync permanen tiap 1000 step ke Drive 5TB!)
-    runner_py = f"{WORK_DIR}/run_rust_cpt_bg.py"
+    runner_py = f"{WORK_DIR}/run_rust_clean_d12_bg.py"
     runner_code = f'''#!/usr/bin/env python3
 import glob, json, os, re, shutil, subprocess, sys, time
 
@@ -500,7 +531,6 @@ BASE_DIR = {BASE_DIR!r}
 BIN_TRAIN = {BIN_TRAIN!r}
 LOC_PRETOK_CPT = {LOC_PRETOK_CPT!r}
 TOK_BYTES_BIN = {TOK_BYTES_BIN!r}
-LOC_BASE_3B_RO = {LOC_BASE_3B_RO!r}
 LOC_CPT_CKPT = {LOC_CPT_CKPT!r}
 DRV_CPT_CKPT = {DRV_CPT_CKPT!r}
 LOC_PT_EXPORT = {LOC_PT_EXPORT!r}
@@ -535,7 +565,7 @@ def sync_step_to_drive(sname: str) -> bool:
     if all_ok:
         open(os.path.join(DRV_CPT_CKPT, "latest.txt.tmp"), "w", encoding="utf-8").write(sname + "\\n")
         os.replace(os.path.join(DRV_CPT_CKPT, "latest.txt.tmp"), os.path.join(DRV_CPT_CKPT, "latest.txt"))
-        subprocess.run(["timeout", "30", "cp", "-f", CPT_LOG, os.path.join(DRV_CPT_CKPT, "cpt_d12.log")])
+        subprocess.run(["timeout", "30", "cp", "-f", CPT_LOG, os.path.join(DRV_CPT_CKPT, "clean_d12.log")])
         os.sync()
     return all_ok
 
@@ -591,7 +621,7 @@ def export_pt_milestone(step_num: int, max_seq_len: int, dev_bs: int, lf):
         lf.write(f"[EXPORT PT OK] {{DRV_PT_EXPORT}}/{{pt_name}}\\n")
         lf.flush()
 
-def run_stage(stage_label: str, max_seq_len: int, dev_bs: int, stop_after: int, resume_sname, init_from_base: bool, lf) -> int:
+def run_stage(stage_label: str, max_seq_len: int, dev_bs: int, stop_after: int, resume_sname, lf) -> int:
     cmd = [
         BIN_TRAIN,
         "--pretok-dir", LOC_PRETOK_CPT,
@@ -624,12 +654,10 @@ def run_stage(stage_label: str, max_seq_len: int, dev_bs: int, stop_after: int, 
         "--eval-shuffle-seed", "-1",
         "--save-every", str(PLAN["save_every"]),
         "--ckpt-dir", LOC_CPT_CKPT,
-        "--json-out", os.path.join(DRV_CPT_CKPT, f"cpt_{{stage_label}}_summary.json"),
+        "--json-out", os.path.join(DRV_CPT_CKPT, f"clean_{{stage_label}}_summary.json"),
     ]
     if resume_sname:
         cmd += ["--resume", os.path.join(LOC_CPT_CKPT, resume_sname)]
-    elif init_from_base:
-        cmd += ["--init-from", LOC_BASE_3B_RO, "--load-optim", "1"]
 
     lf.write(f"\\n[START {{stage_label}}] {{' '.join(cmd)}}\\n")
     lf.flush()
@@ -660,39 +688,39 @@ tot = PLAN["total_cpt_steps"]
 with open(CPT_LOG, "a", encoding="utf-8") as lf:
     rc = 0
     if cur_step < s1:
-        rc = run_stage("stage1_4k", 4096, 4, s1, cur_sname if cur_step >= 0 else None, cur_step < 0, lf)
+        rc = run_stage("stage1_4k", 4096, 4, s1, cur_sname if cur_step >= 0 else None, lf)
         if rc == 0:
             cur_step = s1
             cur_sname = f"step_{{s1:06d}}"
     if rc == 0 and cur_step < tot:
-        rc = run_stage("stage2_8k", 8192, 2, tot, cur_sname, False, lf)
+        rc = run_stage("stage2_8k", 8192, 2, tot, cur_sname, lf)
         if rc == 0:
             cur_step = tot
             cur_sname = f"step_{{tot:06d}}"
     if rc == 0 and cur_step >= tot:
         export_pt_milestone(tot, 8192, 2, lf)
-        lf.write(f"\\n[ALL_CPT_DONE] Full d12 Continual Pre-Training completed at step {{tot}} (~{{(3.02e9 + tot*65536)/1e9:.2f}}B cumulative tokens)!\\n")
+        lf.write(f"\\n[ALL_CLEAN_PRETRAIN_DONE] Full d12 Unified-96K Pure-BF16 Pretraining completed at step {{tot}} (~{{(tot*65536)/1e9:.2f}}B tokens)!\\n")
         lf.write(f"[NEXT] Siap jalankan Clean SFT v7 di atas base checkpoint {{DRV_CPT_CKPT}}/step_{{tot:06d}}!\\n")
         lf.flush()
     elif rc != 0:
         lf.write(f"\\n[ERROR] mesosfer_train exited with rc={{rc}}\\n")
         lf.flush()
-subprocess.run(["timeout", "30", "cp", "-f", CPT_LOG, os.path.join(DRV_CPT_CKPT, "cpt_d12.log")])
+subprocess.run(["timeout", "30", "cp", "-f", CPT_LOG, os.path.join(DRV_CPT_CKPT, "clean_d12.log")])
 '''
     with open(runner_py, "w", encoding="utf-8") as f:
         f.write(runner_code)
     assert snapshot_base_3b() == BASE_3B_SNAPSHOT, "CRITICAL: Base 3B snapshot changed!"
     subprocess.Popen([sys.executable, runner_py], start_new_session=True,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print(f"[LAUNCHED] Background CPT runner started! Total planned={cpt_plan['total_cpt_steps']} steps (~{cpt_plan['cpt_tokens_planned']/1e9:.2f}B fresh tokens; Stage1 4K={cpt_plan['stage1_steps']}, Stage2 8K={cpt_plan['stage2_steps']})", flush=True)
+    print(f"[LAUNCHED] Background clean unified-96K pretrain runner started! Total planned={cpt_plan['total_cpt_steps']} steps (~{cpt_plan['cpt_tokens_planned']/1e9:.2f}B pure-BF16 tokens; Stage1 4K={cpt_plan['stage1_steps']}, Stage2 8K={cpt_plan['stage2_steps']})", flush=True)
     time.sleep(3)
 
 # 10. Live Monitor (aman di-Ctrl+C atau disconnect Colab; tinggal klik Run ulang cell ini di sesi baru untuk lanjut otomatis!)
 try:
     while True:
-        running = bool(subprocess.getoutput("pgrep -f '[r]un_rust_cpt_bg.py|[m]esosfer_train.*pretok_cpt_d12_full'").strip())
+        running = bool(subprocess.getoutput("pgrep -f '[r]un_rust_clean_d12_bg.py|[m]esosfer_train.*ckpt_clean_d12'").strip())
         clear_output(wait=True)
-        print(f"=== MESOSFER d12 CONTINUAL PRE-TRAINING (CPT ~15B) MONITOR ({datetime.now().strftime('%H:%M:%S')}) ===")
+        print(f"=== MESOSFER d12 CLEAN UNIFIED-96K PRETRAINING (~11.4B PURE BF16) MONITOR ({datetime.now().strftime('%H:%M:%S')}) ===")
         print(f"Status: {'RUNNING' if running else 'FINISHED'} | Log: {CPT_LOG} | Drive: {DRV_CPT_CKPT}\n")
         if os.path.isfile(CPT_LOG):
             lines = open(CPT_LOG, "r", encoding="utf-8", errors="replace").readlines()
@@ -701,4 +729,4 @@ try:
             break
         time.sleep(10)
 except KeyboardInterrupt:
-    print("\n[Monitor paused — background CPT continues running & syncing every 1000 steps to Drive]", flush=True)
+    print("\n[Monitor paused — background training continues running & syncing every 1000 steps to Drive]", flush=True)
