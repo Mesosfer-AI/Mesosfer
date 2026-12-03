@@ -41,6 +41,7 @@ parser.add_argument('-m', '--max-tokens', type=int, default=512, help='Maximum n
 parser.add_argument('--max-seq-len', type=int, default=None, help='Max sequence length')
 parser.add_argument('--device-batch-size', type=int, default=1, help='Device batch size')
 parser.add_argument('--repetition-penalty', '--rep-penalty', type=float, default=1.1, help='Repetition penalty (default: 1.1)')
+parser.add_argument('--frequency-penalty', '--freq-penalty', type=float, default=0.35, help='Cumulative frequency penalty (default: 0.35)')
 parser.add_argument('--system-prompt', type=str, default=DEFAULT_SYSTEM_PROMPT, help='System prompt for Mesosfer persona')
 parser.add_argument('--no-system-prompt', action='store_true', help='Disable system prompt')
 parser.add_argument('--sandbox-docker', action='store_true', help='Use isolated Docker container for sandbox execution')
@@ -200,7 +201,7 @@ def print_welcome(meta):
         f"{C.purple}{C.bold}Session Info{C.reset}",
         f"model tag : {args.model_tag or 'auto'}",
         f"layers    : {depth} · embd: {embd}",
-        f"sampler   : temp: {args.temperature} · rep-pen: {args.repetition_penalty}",
+        f"sampler   : temp: {args.temperature} · rep-pen: {args.repetition_penalty} · freq-pen: {args.frequency_penalty}",
         f"system    : {'Mesosfer Persona' if active_system_prompt else 'None'}",
         f"sandbox   : {'Docker' if sandbox.use_docker else 'Local'} ({sandbox.workspace_dir})",
     ]
@@ -408,6 +409,18 @@ while True:
                 print_console("Invalid repetition penalty.")
         continue
 
+    if user_input.lower().startswith(('/freq', '/frequency_penalty', '/freq_penalty')):
+        parts = user_input.split()
+        if len(parts) == 1:
+            print_console(f"Frequency Penalty: {args.frequency_penalty}")
+        else:
+            try:
+                args.frequency_penalty = max(0.0, min(2.0, float(parts[1])))
+                print_console(f"Frequency penalty set to {args.frequency_penalty}")
+            except ValueError:
+                print_console("Invalid frequency penalty.")
+        continue
+
     if user_input.lower().startswith(('/maxtokens', '/max_tokens', '/max-tokens')):
         parts = user_input.split()
         if len(parts) == 1:
@@ -545,6 +558,7 @@ while True:
         "temperature": args.temperature,
         "top_k": args.top_k,
         "repetition_penalty": args.repetition_penalty,
+        "frequency_penalty": args.frequency_penalty,
     }
     response_tokens = []
     response_text_list = []

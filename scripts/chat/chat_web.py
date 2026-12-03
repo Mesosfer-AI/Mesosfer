@@ -69,6 +69,7 @@ parser.add_argument('-t', '--temperature', type=float, default=0.8, help='Defaul
 parser.add_argument('-k', '--top-k', type=int, default=50, help='Default top-k sampling parameter')
 parser.add_argument('-m', '--max-tokens', type=int, default=512, help='Default max tokens for generation')
 parser.add_argument('-r', '--repetition-penalty', type=float, default=1.1, help='Default repetition penalty (default: 1.1)')
+parser.add_argument('--frequency-penalty', type=float, default=0.35, help='Default cumulative frequency penalty (default: 0.35)')
 parser.add_argument('-g', '--model-tag', type=str, default=None, help='Model tag to load')
 parser.add_argument('-s', '--step', type=int, default=None, help='Step to load')
 parser.add_argument('-p', '--port', type=int, default=8000, help='Port to run the server on')
@@ -154,6 +155,7 @@ class ChatRequest(BaseModel):
     max_tokens: Optional[int] = None
     top_k: Optional[int] = None
     repetition_penalty: Optional[float] = None
+    frequency_penalty: Optional[float] = None
 
 # Feedback storage path (relative to project root)
 RLHF_FEEDBACK_PATH = Path("data/rlhf/feedback.jsonl")
@@ -300,12 +302,14 @@ async def generate_stream(
     max_new_tokens=None,
     top_k=None,
     repetition_penalty=None,
+    frequency_penalty=None,
 ) -> AsyncGenerator[str, None]:
     """Generate assistant response with streaming."""
     temperature = temperature if temperature is not None else args.temperature
     max_new_tokens = max_new_tokens if max_new_tokens is not None else args.max_tokens
     top_k = top_k if top_k is not None else args.top_k
     repetition_penalty = repetition_penalty if repetition_penalty is not None else args.repetition_penalty
+    frequency_penalty = frequency_penalty if frequency_penalty is not None else args.frequency_penalty
 
     assistant_end = worker.tokenizer.encode_special("<|assistant_end|>")
     bos = worker.tokenizer.get_bos_token_id()
@@ -322,6 +326,7 @@ async def generate_stream(
         temperature=temperature,
         top_k=top_k,
         repetition_penalty=repetition_penalty,
+        frequency_penalty=frequency_penalty,
         seed=random.randint(0, 2**31 - 1)
     ):
         token = token_column[0]
@@ -412,6 +417,7 @@ async def chat_completions(request: ChatRequest):
                     max_new_tokens=request.max_tokens,
                     top_k=request.top_k,
                     repetition_penalty=request.repetition_penalty,
+                    frequency_penalty=request.frequency_penalty,
                 ):
                     # Accumulate response for logging
                     chunk_data = json.loads(chunk.replace("data: ", "").strip())

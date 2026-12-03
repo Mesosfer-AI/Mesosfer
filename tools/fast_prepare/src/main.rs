@@ -67,6 +67,15 @@ struct Args {
     /// Clear existing shards in output_dir before starting
     #[arg(long)]
     fresh: bool,
+
+    /// Continual Pre-Training boost profile (35% ID, 35% Cybersec, 25% Python/Clean Code, 5% Math)
+    /// drawing from the reverse end of the seed=42 HF file queue for zero overlap with base_data_cybersecurity
+    #[arg(long)]
+    cpt_boost: bool,
+
+    /// Filename prefix for generated train shards (defaults to "shard", or "cpt_boost" when --cpt-boost is set)
+    #[arg(long, default_value = "shard")]
+    shard_prefix: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -108,6 +117,30 @@ impl Bucket {
             Bucket::Reasoning => 0.10,
         }
     }
+    fn cpt_boost_share(self) -> f64 {
+        match self {
+            Bucket::General => 0.35,
+            Bucket::Code => 0.25,
+            Bucket::Cybersecurity => 0.35,
+            Bucket::Reasoning => 0.05,
+        }
+    }
+}
+
+fn is_cpt_boost_source(name: &str) -> bool {
+    matches!(
+        name,
+        "fineweb2_id"
+            | "wikipedia_id"
+            | "swallow_code_v2"
+            | "secure_code_python"
+            | "code_sql"
+            | "secure_code_shell"
+            | "primus_nemotron_cc"
+            | "primus_fineweb"
+            | "primus_seed"
+            | "finemath"
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -779,14 +812,22 @@ fn main() -> Result<()> {
         .connect_timeout(Duration::from_secs(20))
         .build()?;
 
-    ensure_climbmix_min_shards(&client, token.as_deref(), &base_dir);
+    if !args.cpt_boost {
+        ensure_climbmix_min_shards(&client, token.as_deref(), &base_dir);
+    }
 
     let max_chars = (args.max_tokens as f64 * CHARS_PER_TOKEN) as u64;
     let shard_max_chars = args.shard_mb * 1_000_000;
+    let effective_val_ratio = if args.cpt_boost { 0.0 } else { args.val_ratio };
+    let effective_prefix = if args.cpt_boost && args.shard_prefix == "shard" {
+        "cpt_boost".to_string()
+    } else {
+        args.shard_prefix.clone()
+    };
     let specs = default_sources();
 
     // Parallel file-list discovery across all sources
-    println!("[DISCOVERY] Listing remote files across {} HuggingFace sources...", specs.len());
+    println!("[DISCOVERY] Listing remote files across {} HuggingFace sources (cpt_boost={})...", specs.len(), args.cpt_boost);
     let mut handles = Vec::new();
     for spec in specs {
         let c = client.clone();
@@ -803,9 +844,18 @@ fn main() -> Result<()> {
         let (spec, res) = h.join().expect("discovery thread panicked");
         match res {
             Ok(mut files) if !files.is_empty() => {
-                // Sort then deterministic shuffle so every run has diverse shard coverage
+                // Sort then deterministic shuffle with seed=42 across ALL 24 sources so RNG state
+                // stays 1:1 aligned with the original 14B base_data_cybersecurity run.
                 files.sort_by(|a, b| a.0.cmp(&b.0));
                 files.shuffle(&mut rng);
+                if args.cpt_boost {
+                    if !is_cpt_boost_source(spec.name) {
+                        continue;
+                    }
+                    if files.len() > 1 {
+                        files.reverse();
+                    }
+                }
                 println!("  + {:24} {:5} files ({})", spec.name, files.len(), spec.bucket.name());
                 states.push(SourceState {
                     chars_cap: (spec.max_tokens as f64 * CHARS_PER_TOKEN) as u64,
@@ -824,11 +874,12 @@ fn main() -> Result<()> {
     let num_sources = states.len();
     let source_caps: Arc<Vec<u64>> = Arc::new(states.iter().map(|s| s.chars_cap).collect());
     let source_written: Arc<Vec<AtomicU64>> = Arc::new((0..num_sources).map(|_| AtomicU64::new(0)).collect());
+    let share_for = |b: Bucket| if args.cpt_boost { b.cpt_boost_share() } else { b.target_share() };
     let bucket_caps: [u64; 4] = [
-        (max_chars as f64 * Bucket::General.target_share()) as u64,
-        (max_chars as f64 * Bucket::Code.target_share()) as u64,
-        (max_chars as f64 * Bucket::Cybersecurity.target_share()) as u64,
-        (max_chars as f64 * Bucket::Reasoning.target_share()) as u64,
+        (max_chars as f64 * share_for(Bucket::General)) as u64,
+        (max_chars as f64 * share_for(Bucket::Code)) as u64,
+        (max_chars as f64 * share_for(Bucket::Cybersecurity)) as u64,
+        (max_chars as f64 * share_for(Bucket::Reasoning)) as u64,
     ];
     let bucket_written: Arc<[AtomicU64; 4]> = Arc::new([
         AtomicU64::new(0),
@@ -986,15 +1037,16 @@ fn main() -> Result<()> {
         if docs.is_empty() {
             return Ok(());
         }
-        let mut s_rng = StdRng::seed_from_u64(42 + *s_idx as u64);
+        let seed_base: u64 = if args.cpt_boost { 20261203 } else { 42 };
+        let mut s_rng = StdRng::seed_from_u64(seed_base + *s_idx as u64);
         docs.shuffle(&mut s_rng);
-        let val_n = ((docs.len() as f64) * args.val_ratio).round() as usize;
+        let val_n = ((docs.len() as f64) * effective_val_ratio).round() as usize;
         let val_n = val_n.min(docs.len().saturating_sub(1));
         let val_docs: Vec<String> = docs.split_off(docs.len() - val_n);
         let train_docs = std::mem::take(docs);
         *chars = 0;
 
-        let train_path = output_dir.join(format!("shard_{:05}.parquet", *s_idx));
+        let train_path = output_dir.join(format!("{}_{:05}.parquet", effective_prefix, *s_idx));
         *s_idx += 1;
         w_tx.send((train_docs, train_path))
             .map_err(|e| anyhow!("Writer channel closed: {e}"))?;
@@ -1113,7 +1165,41 @@ fn main() -> Result<()> {
         let c = bucket_written[b.idx()].load(Ordering::Relaxed) as f64;
         let bt = c / CHARS_PER_TOKEN;
         let share = if total_chars > 0 { 100.0 * c / (total_chars as f64) } else { 0.0 };
-        println!("  - {:14}: ~{:6.2}B tok ({:4.1}%, target {:2.0}%)", b.name(), bt / 1e9, share, b.target_share() * 100.0);
+        println!("  - {:14}: ~{:6.2}B tok ({:4.1}%, target {:2.0}%)", b.name(), bt / 1e9, share, share_for(b) * 100.0);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cpt_boost_shares_and_disjoint_reverse_queue() {
+        let sum_std: f64 = Bucket::ALL.iter().map(|b| b.target_share()).sum();
+        let sum_cpt: f64 = Bucket::ALL.iter().map(|b| b.cpt_boost_share()).sum();
+        assert!((sum_std - 1.0).abs() < 1e-9);
+        assert!((sum_cpt - 1.0).abs() < 1e-9);
+
+        let boost_names: Vec<&str> = default_sources()
+            .into_iter()
+            .filter(|s| is_cpt_boost_source(s.name))
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(boost_names.len(), 10);
+        assert!(boost_names.contains(&"fineweb2_id"));
+        assert!(boost_names.contains(&"primus_nemotron_cc"));
+        assert!(boost_names.contains(&"secure_code_python"));
+        assert!(!boost_names.contains(&"climbmix"));
+
+        // Reversing a shuffled multi-file queue yields disjoint front slices
+        let mut files: Vec<String> = (0..100).map(|i| format!("part_{i:03}.parquet")).collect();
+        let mut rng = StdRng::seed_from_u64(42);
+        files.shuffle(&mut rng);
+        let front_10: std::collections::HashSet<_> = files.iter().take(10).cloned().collect();
+        let mut rev = files.clone();
+        rev.reverse();
+        let rev_front_10: std::collections::HashSet<_> = rev.iter().take(10).cloned().collect();
+        assert!(front_10.is_disjoint(&rev_front_10));
+    }
 }

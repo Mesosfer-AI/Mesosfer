@@ -16,7 +16,7 @@ import torch.nn.functional as F
 import signal
 import warnings
 from contextlib import contextmanager
-from collections import deque
+from collections import Counter, deque
 from mesosfer.utils.common import compute_init, autodetect_device_type, COMPUTE_DTYPE
 from mesosfer.utils.checkpoint_manager import load_model
 
@@ -224,6 +224,31 @@ def apply_repetition_penalty(logits, token_history, penalty=1.0, exclude_tokens=
         logits[row_idx, unique_tokens] = penalized
     return logits
 
+
+def apply_frequency_penalty(logits, token_history, penalty=0.0, exclude_tokens=None):
+    """
+    Subtract `penalty * count(tok)` from logits for each generated token in history
+    (OpenAI / vLLM style cumulative frequency penalty). Special delimiter/EOS tokens
+    in `exclude_tokens` are never penalized.
+    """
+    if penalty <= 0.0 or not token_history:
+        return logits
+    excluded = set(exclude_tokens) if exclude_tokens else set()
+    for row_idx, history in enumerate(token_history):
+        if not history:
+            continue
+        counts = Counter(t for t in history if t not in excluded)
+        if not counts:
+            continue
+        tok_ids = list(counts.keys())
+        freq = torch.tensor(
+            [counts[t] for t in tok_ids],
+            dtype=logits.dtype,
+            device=logits.device,
+        )
+        logits[row_idx, tok_ids] = logits[row_idx, tok_ids] - penalty * freq
+    return logits
+
 # -----------------------------------------------------------------------------
 
 class RowState:
@@ -246,7 +271,7 @@ class Engine:
         self.tokenizer = tokenizer # needed for tool use
 
     @torch.inference_mode()
-    def generate(self, tokens, num_samples=1, max_tokens=None, temperature=1.0, top_k=None, repetition_penalty=1.0, seed=42, stop_on_tool_call=False, max_tool_calls=8):
+    def generate(self, tokens, num_samples=1, max_tokens=None, temperature=1.0, top_k=None, repetition_penalty=1.0, frequency_penalty=0.0, seed=42, stop_on_tool_call=False, max_tool_calls=8):
         """Same as generate, but does single prefill and then clones the KV cache.
 
         stop_on_tool_call: when True, a row completes as soon as it emits <|tool_end|>
@@ -332,13 +357,19 @@ class Engine:
             if all(state.completed for state in row_states):
                 break
 
-            # Apply repetition penalty only to assistant-generated tokens (never penalizing prompt,
-            # forced tool outputs, or special delimiters).
-            if repetition_penalty > 1.0:
+            # Apply repetition/frequency penalties only to assistant-generated tokens
+            # (never penalizing prompt, forced tool outputs, or special delimiters).
+            if repetition_penalty > 1.0 or frequency_penalty > 0.0:
                 history = [state.generated_tokens for state in row_states]
-                logits_to_sample = apply_repetition_penalty(
-                    logits.clone(), history, repetition_penalty, exclude_tokens=special_token_ids
-                )
+                logits_to_sample = logits.clone()
+                if repetition_penalty > 1.0:
+                    logits_to_sample = apply_repetition_penalty(
+                        logits_to_sample, history, repetition_penalty, exclude_tokens=special_token_ids
+                    )
+                if frequency_penalty > 0.0:
+                    logits_to_sample = apply_frequency_penalty(
+                        logits_to_sample, history, frequency_penalty, exclude_tokens=special_token_ids
+                    )
             else:
                 logits_to_sample = logits
 
