@@ -3970,12 +3970,12 @@ mod tests {
     fn test_v5_hygiene_guards_and_cyber_core_dataset() {
         let re = ConvertersRegex::new();
 
-        // 1. All 278 curated zero-clone rows of mesosfer_cyber_core_v5.jsonl load cleanly with require_clean_ending=true
+        // 1. All 220 curated zero-clone rows of mesosfer_cyber_core_v5.jsonl load cleanly with require_clean_ending=true
         let v5_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../data/sft/mesosfer_cyber_core_v5.jsonl");
         let v5_convs = load_jsonl_conversations(&v5_path, &re, false, true, false, None)
             .expect("load mesosfer_cyber_core_v5.jsonl");
-        assert_eq!(v5_convs.len(), 278);
+        assert_eq!(v5_convs.len(), 220);
 
         // 2. Reversed JSON tool key order gets canonicalized & adjacent think parts merge cleanly
         let messy = vec![
