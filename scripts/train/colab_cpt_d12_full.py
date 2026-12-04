@@ -132,7 +132,52 @@ def verify_tok_pair(bin_path: str, idx_path: str) -> tuple:
     except Exception:
         return False, 0, 0
 
+TARGET_PLAN_VERSION = 2
+TARGET_WEIGHT_DECAY = 0.08
+TARGET_WARMDOWN_RATIO = 0.88
+
 already_running = bool(subprocess.getoutput("pgrep -f '[r]un_rust_clean_d12_bg.py|[m]esosfer_train.*ckpt_clean_d12'").strip())
+needs_schedule_upgrade = False
+if os.path.isfile(CPT_PLAN_DRV):
+    try:
+        _cur_plan = json.load(open(CPT_PLAN_DRV, "r", encoding="utf-8"))
+        if int(_cur_plan.get("plan_version", 1)) < TARGET_PLAN_VERSION:
+            needs_schedule_upgrade = True
+    except Exception:
+        pass
+
+if needs_schedule_upgrade and already_running:
+    print(
+        f"[SCHEDULE UPGRADE v{TARGET_PLAN_VERSION}] Detected legacy v1 plan (wd=0.28, warmdown=0.50). "
+        f"Upgrading to wd={TARGET_WEIGHT_DECAY}, warmdown={TARGET_WARMDOWN_RATIO} with zero-loss --resume...",
+        flush=True,
+    )
+    if os.path.isfile(CPT_LOG):
+        _log_txt = open(CPT_LOG, "r", encoding="utf-8", errors="replace").read()
+        _m_steps = re.findall(r"step\s+(\d+)/\d+", _log_txt)
+        if _m_steps:
+            _cur_st = int(_m_steps[-1])
+            if (_cur_st % 1000) >= 800:
+                _next_ckpt = ((_cur_st // 1000) + 1) * 1000
+                _target_sync = f"[DRIVE] Synced step_{_next_ckpt:06d}"
+                print(
+                    f"[SCHEDULE UPGRADE] At step {_cur_st} (close to step_{_next_ckpt:06d}); "
+                    f"waiting up to 12m for Drive sync before restarting...",
+                    flush=True,
+                )
+                _t_wait = time.time()
+                while time.time() - _t_wait < 720:
+                    _lt = open(CPT_LOG, "r", encoding="utf-8", errors="replace").read()
+                    if _target_sync in _lt:
+                        print(f"[SCHEDULE UPGRADE] Confirmed {_target_sync}!", flush=True)
+                        break
+                    if not subprocess.getoutput("pgrep -f '[m]esosfer_train.*ckpt_clean_d12'").strip():
+                        break
+                    time.sleep(5)
+    subprocess.run(["pkill", "-f", "[r]un_rust_clean_d12_bg.py"], check=False)
+    subprocess.run(["pkill", "-f", "[m]esosfer_train.*ckpt_clean_d12"], check=False)
+    time.sleep(3)
+    already_running = False
 
 if not already_running:
     # Hentikan proses CPT lama (mismatch tokenizer step_046080) jika masih berjalan agar VRAM L4 bersih
@@ -199,6 +244,7 @@ if not already_running:
         BIN_FAST_PREP,
         [
             f"{BIN_CACHE}/fast_prepare",
+            f"{DRV_ROOT}/bin/sm89_1fdd6b4_cu{cuda_ver}/fast_prepare",
             f"{DRV_ROOT}/bin/sm89_e2e3294_cu{cuda_ver}/fast_prepare",
             f"{DRV_ROOT}/bin/sm89_8728998_cu{cuda_ver}/fast_prepare",
         ],
@@ -210,6 +256,7 @@ if not already_running:
         BIN_PRETOK,
         [
             f"{BIN_CACHE}/pretokenize",
+            f"{DRV_ROOT}/bin/sm89_1fdd6b4_cu{cuda_ver}/pretokenize",
             f"{DRV_ROOT}/bin/sm89_e2e3294_cu{cuda_ver}/pretokenize",
             f"{DRV_ROOT}/bin/sm89_8728998_cu{cuda_ver}/pretokenize",
         ],
@@ -221,6 +268,7 @@ if not already_running:
         BIN_TRAIN,
         [
             f"{BIN_CACHE}/mesosfer_train",
+            f"{DRV_ROOT}/bin/sm89_1fdd6b4_cu{cuda_ver}/mesosfer_train",
             f"{DRV_ROOT}/bin/sm89_e2e3294_cu{cuda_ver}/mesosfer_train",
             f"{DRV_ROOT}/bin/sm89_8728998_cu{cuda_ver}/mesosfer_train",
             f"{DRV_ROOT}/bin/sm89_b3c970a_cu{cuda_ver}/mesosfer_train",
@@ -443,7 +491,22 @@ print(f"BOS_ID={{bos_id}} VOCAB={{len(ranks)+len(specials)}} TB_LEN={{tb.numel()
     # 7. Hitung / load horizon deterministik _CLEAN_PLAN.json (dibekukan sekali di Drive agar semua sesi resume konsisten 100%)
     if os.path.isfile(CPT_PLAN_DRV):
         cpt_plan = json.load(open(CPT_PLAN_DRV, "r", encoding="utf-8"))
-        print(f"[PLAN] Loaded frozen clean pretrain plan from Drive: {cpt_plan}", flush=True)
+        if int(cpt_plan.get("plan_version", 1)) < TARGET_PLAN_VERSION:
+            cpt_plan["plan_version"] = TARGET_PLAN_VERSION
+            cpt_plan["weight_decay"] = TARGET_WEIGHT_DECAY
+            cpt_plan["warmdown_ratio"] = TARGET_WARMDOWN_RATIO
+            cpt_plan["schedule_upgraded_at"] = datetime.now(timezone.utc).isoformat()
+            tmp_p = f"{CPT_PLAN_DRV}.tmp"
+            json.dump(cpt_plan, open(tmp_p, "w", encoding="utf-8"), indent=2)
+            os.replace(tmp_p, CPT_PLAN_DRV)
+            os.sync()
+            print(
+                f"[PLAN] Upgraded frozen plan -> v{TARGET_PLAN_VERSION} "
+                f"(weight_decay={TARGET_WEIGHT_DECAY}, warmdown_ratio={TARGET_WARMDOWN_RATIO}): {cpt_plan}",
+                flush=True,
+            )
+        else:
+            print(f"[PLAN] Loaded frozen clean pretrain plan from Drive: {cpt_plan}", flush=True)
     else:
         total_train_toks = 0
         total_train_docs = 0
@@ -462,6 +525,7 @@ print(f"BOS_ID={{bos_id}} VOCAB={{len(ranks)+len(specials)}} TB_LEN={{tb.numel()
             stage1_steps = total_cpt_steps - 500
         stage2_steps = total_cpt_steps - stage1_steps
         cpt_plan = {
+            "plan_version": TARGET_PLAN_VERSION,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "cpt_tag": CPT_TAG,
             "init_from": "clean_scratch_unified_bilingual_96k",
@@ -475,9 +539,9 @@ print(f"BOS_ID={{bos_id}} VOCAB={{len(ranks)+len(specials)}} TB_LEN={{tb.numel()
             "cpt_tokens_planned": total_cpt_steps * 65536,
             "init_lr_frac": 1.0,
             "warmup_steps": 400,
-            "warmdown_ratio": 0.50,
+            "warmdown_ratio": TARGET_WARMDOWN_RATIO,
             "final_lr_frac": 0.05,
-            "weight_decay": 0.28,
+            "weight_decay": TARGET_WEIGHT_DECAY,
             "save_every": 1000,
             "eval_every": 1000,
         }
@@ -720,11 +784,16 @@ try:
     while True:
         running = bool(subprocess.getoutput("pgrep -f '[r]un_rust_clean_d12_bg.py|[m]esosfer_train.*ckpt_clean_d12'").strip())
         clear_output(wait=True)
-        print(f"=== MESOSFER d12 CLEAN UNIFIED-96K PRETRAINING (~11.4B PURE BF16) MONITOR ({datetime.now().strftime('%H:%M:%S')}) ===")
+        print(f"=== MESOSFER d12 CLEAN UNIFIED-96K PRETRAINING (~11.4B PURE BF16, v{TARGET_PLAN_VERSION}) MONITOR ({datetime.now().strftime('%H:%M:%S')}) ===")
         print(f"Status: {'RUNNING' if running else 'FINISHED'} | Log: {CPT_LOG} | Drive: {DRV_CPT_CKPT}\n")
         if os.path.isfile(CPT_LOG):
             lines = open(CPT_LOG, "r", encoding="utf-8", errors="replace").readlines()
-            print("".join(lines[-28:]), flush=True)
+            val_lines = [ln for ln in lines if "Validation bpb:" in ln]
+            if val_lines:
+                print("--- Recent Validation BPB Milestones ---")
+                print("".join(val_lines[-8:]), end="")
+                print("--- Recent Training Steps ---")
+            print("".join(lines[-22:]), flush=True)
         if not running:
             break
         time.sleep(10)
