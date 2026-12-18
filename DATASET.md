@@ -14,9 +14,9 @@ stages of **mesosfer**, kept in sync with the source of truth in code:
 
 | Mode                                             | Scaling Params | Ratio | Tokens Needed | Tokens Available | Status              |
 | :------------------------------------------------- | :--------------- | :------ | :-------------- | :----------------- | :-------------------- |
-| Speedrun (`--target-param-data-ratio=10`)        | ~6.8B          | 10×  | ~68B          | ~157B            | ✅ surplus          |
-| Recommended (`--target-param-data-ratio=15`)     | ~6.8B          | 15×  | ~103B         | ~157B            | ✅ surplus          |
-| Compute-optimal (`--target-param-data-ratio=18`) | ~6.8B          | 18×  | ~123B         | ~157B            | ✅ surplus          |
+| Speedrun (`--target-param-data-ratio=10`)        | ~6.8B          | 10×  | ~68B          | ~197B            | ✅ surplus          |
+| Recommended (`--target-param-data-ratio=15`)     | ~6.8B          | 15×  | ~103B         | ~197B            | ✅ surplus          |
+| Compute-optimal (`--target-param-data-ratio=18`) | ~6.8B          | 18×  | ~123B         | ~197B            | ✅ surplus          |
 
 > **Depth 32 config:** `n_embd = 32 × 128 = 4096`, **96K vocab**, ~13.7B total params (legacy VE; ~9.3B with `--ve-layers=4`), ~6.8B scaling params (transformer matrices + lm_head, excl. embeddings).
 > Recommended: `--depth=32 --target-param-data-ratio=10` (~68B, comfortable surplus) or `=15` (~103B, marginal). Use `--ve-layers=4 --grad-checkpoint` to cut memory.
@@ -43,12 +43,12 @@ bucket; their share within `general` comes only from their `DOMAIN_SAMPLING_WEIG
 
 | Bucket           | Share | Sources                                              |
 | :----------------- | :------ | :----------------------------------------------------- |
-| General (EN + ID)| 50%   | `climbmix`, `wikipedia_id`, `fineweb2_id`            |
-| Code             | 25%   | `secure_code_*`, `code_*`, `metasploit`, `exploitdb` |
-| Cybersecurity    | 15%   | CVE feeds, threat intel, detection rules, local data |
+| General (EN + ID)| 80%   | `climbmix`, `wikipedia_id`, `fineweb2_id`            |
+| Code             | 5%    | `secure_code_*`, `code_*`, `metasploit`, `exploitdb` |
+| Cybersecurity    | 5%    | CVE feeds, threat intel, detection rules, local data |
 | Reasoning / Math | 10%   | `finemath`, `nemotron_cc_math`                       |
 
-> Total `max_tokens` available across all sources is ~157B — the shares decide
+> Total `max_tokens` available across all sources is ~197B — the shares decide
 > how the run's budget is divided, `max_tokens` only caps how much a source can give.
 
 #### `--stage cpt` (`CPT_TARGET_SHARE`) — continued pretraining
@@ -170,7 +170,7 @@ the realized mix stays on target even though document lengths differ per domain.
 | `code_jupyter`              | Code          | 1.0    | 2.0B       | `bigcode/the-stack-dedup`                   | Notebooks — machine learning / AI code.  |
 | `nemotron_cc_math`          | Reasoning     | 1.0    | 18.0B      | `nvidia/Nemotron-CC-Math-v1` (`4plus`)      | High-quality math/reasoning corpus.      |
 | `finemath`                  | Reasoning     | 0.9    | 3.0B       | `HuggingFaceTB/finemath` (`finemath-4plus`) | Math reasoning.                          |
-| `climbmix`                  | General       | 1.0    | 60.0B      | `karpathy/climbmix-400b-shuffle`            | Primary EN general pretraining corpus.   |
+| `climbmix`                  | General       | 1.0    | 100.0B     | `karpathy/climbmix-400b-shuffle`            | Primary EN general pretraining corpus.   |
 | `fineweb2_id`               | General       | 0.3    | 3.0B       | `HuggingFaceFW/fineweb-2` (`ind_Latn`)      | Indonesian web text.                     |
 | `wikipedia_id`              | General       | 0.15   | 0.2B       | `wikimedia/wikipedia` (`20231101.id`)       | Indonesian Wikipedia.                    |
 

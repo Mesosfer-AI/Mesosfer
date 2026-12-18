@@ -121,6 +121,27 @@ def test_stage_profiles_sum_to_one():
     assert sum(prepare_data.PRETRAIN_TARGET_SHARE.values()) == pytest.approx(1.0)
     assert sum(prepare_data.CPT_TARGET_SHARE.values()) == pytest.approx(1.0)
     assert sum(prepare_data.TARGET_DOMAIN_SHARE.values()) == pytest.approx(1.0)
+    assert prepare_data.PRETRAIN_TARGET_SHARE == {
+        "general": 0.80,
+        "code": 0.05,
+        "cybersecurity": 0.05,
+        "instruction": 0.10,
+    }
+    assert prepare_data.TARGET_DOMAIN_SHARE == prepare_data.PRETRAIN_TARGET_SHARE
+
+
+def test_pretrain_buckets_have_surplus_supply_at_d32():
+    target_tokens = prepare_data.estimate_tokens_for_depth(32)
+    bucket_caps = {}
+    for name, cfg in prepare_data.DATASET_SOURCES.items():
+        bucket = prepare_data._source_bucket(name, stage="pretrain")
+        cap = prepare_data._effective_source_cap_tokens(cfg)
+        bucket_caps[bucket] = bucket_caps.get(bucket, 0) + cap
+
+    for bucket, share in prepare_data.PRETRAIN_TARGET_SHARE.items():
+        assert bucket_caps[bucket] >= target_tokens * share, (
+            f"bucket {bucket} under-supplied for d32: {bucket_caps[bucket]:,} < {target_tokens * share:,.0f}"
+        )
 
 
 def test_cpt_cyber_and_code_leaf_shares_sum_correctly():

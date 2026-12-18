@@ -84,7 +84,7 @@ Data preparation must be completed **before** training. Run these steps in order
 
 #### Step 2a — Download and Prepare Pretraining Datasets (Rust — Recommended)
 
-Use the multi-threaded Rust preparer (`tools/fast_prepare`) to download, filter, balance (50% General / 25% Code / 15% Cybersecurity / 10% Reasoning), and write Parquet train/val shards into `~/.cache/mesosfer/base_data_cybersecurity` (~4 min for 40B tokens on a fast connection):
+Use the multi-threaded Rust preparer (`tools/fast_prepare`) to download, filter, balance (80% General / 5% Code / 5% Cybersecurity / 10% Reasoning), and write Parquet train/val shards into `~/.cache/mesosfer/base_data_cybersecurity` (~4 min for 40B tokens on a fast connection):
 
 ```bash
 # Install Rust (if needed): https://rustup.rs

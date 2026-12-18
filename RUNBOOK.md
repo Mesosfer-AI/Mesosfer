@@ -58,7 +58,7 @@ python -m scripts.data.prepare_data --d16
 ```
 
 Writes ~15B tokens to `~/.cache/mesosfer/base_data_cybersecurity/` at the pretrain mix
-(general 50% / code 25% / cybersecurity 15% / reasoning 10%). Resumable — re-run the
+(general 80% / code 5% / cybersecurity 5% / reasoning 10%). Resumable — re-run the
 same command after an interruption. Check progress any time:
 
 ```bash

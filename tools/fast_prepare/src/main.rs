@@ -102,9 +102,9 @@ impl Bucket {
     }
     fn target_share(self) -> f64 {
         match self {
-            Bucket::General => 0.50,
-            Bucket::Code => 0.25,
-            Bucket::Cybersecurity => 0.15,
+            Bucket::General => 0.80,
+            Bucket::Code => 0.05,
+            Bucket::Cybersecurity => 0.05,
             Bucket::Reasoning => 0.10,
         }
     }
@@ -123,11 +123,11 @@ struct SourceSpec {
 
 fn default_sources() -> Vec<SourceSpec> {
     vec![
-        // General (50%)
-        SourceSpec { name: "climbmix", repo: "karpathy/climbmix-400b-shuffle", prefix: "", text_col: "text", bucket: Bucket::General, weight: 1.0, max_tokens: 60_000_000_000 },
+        // General (80%)
+        SourceSpec { name: "climbmix", repo: "karpathy/climbmix-400b-shuffle", prefix: "", text_col: "text", bucket: Bucket::General, weight: 1.0, max_tokens: 100_000_000_000 },
         SourceSpec { name: "fineweb2_id", repo: "HuggingFaceFW/fineweb-2", prefix: "data/ind_Latn/train/", text_col: "text", bucket: Bucket::General, weight: 0.30, max_tokens: 3_000_000_000 },
         SourceSpec { name: "wikipedia_id", repo: "wikimedia/wikipedia", prefix: "20231101.id/", text_col: "text", bucket: Bucket::General, weight: 0.15, max_tokens: 200_000_000 },
-        // Code (25%)
+        // Code (5%)
         SourceSpec { name: "swallow_code_v2", repo: "tokyotech-llm/swallow-code-v2", prefix: "stage4-llm-rewrite/", text_col: "text", bucket: Bucket::Code, weight: 1.3, max_tokens: 5_000_000_000 },
         SourceSpec { name: "secure_code_python", repo: "bigcode/the-stack-dedup", prefix: "data/python/", text_col: "content", bucket: Bucket::Code, weight: 1.4, max_tokens: 4_000_000_000 },
         SourceSpec { name: "secure_code_c", repo: "bigcode/the-stack-dedup", prefix: "data/c/", text_col: "content", bucket: Bucket::Code, weight: 1.4, max_tokens: 3_000_000_000 },
@@ -144,7 +144,7 @@ fn default_sources() -> Vec<SourceSpec> {
         SourceSpec { name: "code_assembly", repo: "bigcode/the-stack-dedup", prefix: "data/assembly/", text_col: "content", bucket: Bucket::Code, weight: 1.6, max_tokens: 800_000_000 },
         SourceSpec { name: "code_csharp", repo: "bigcode/the-stack-dedup", prefix: "data/c-sharp/", text_col: "content", bucket: Bucket::Code, weight: 1.2, max_tokens: 2_000_000_000 },
         SourceSpec { name: "code_jupyter", repo: "bigcode/the-stack-dedup", prefix: "data/jupyter-notebook/", text_col: "content", bucket: Bucket::Code, weight: 1.0, max_tokens: 2_000_000_000 },
-        // Cybersecurity (15%)
+        // Cybersecurity (5%)
         SourceSpec { name: "primus_nemotron_cc", repo: "trend-cybertron/Primus-Nemotron-CC", prefix: "data/", text_col: "text", bucket: Bucket::Cybersecurity, weight: 2.1, max_tokens: 7_600_000_000 },
         SourceSpec { name: "primus_fineweb", repo: "trendmicro-ailab/Primus-FineWeb", prefix: "data/", text_col: "text", bucket: Bucket::Cybersecurity, weight: 1.9, max_tokens: 5_000_000_000 },
         SourceSpec { name: "primus_seed", repo: "trendmicro-ailab/Primus-Seed", prefix: "data/", text_col: "text", bucket: Bucket::Cybersecurity, weight: 2.2, max_tokens: 2_000_000_000 },
@@ -1116,4 +1116,38 @@ fn main() -> Result<()> {
         println!("  - {:14}: ~{:6.2}B tok ({:4.1}%, target {:2.0}%)", b.name(), bt / 1e9, share, b.target_share() * 100.0);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_pretrain_target_shares_and_supply() {
+        assert!((Bucket::General.target_share() - 0.80).abs() < 1e-9);
+        assert!((Bucket::Code.target_share() - 0.05).abs() < 1e-9);
+        assert!((Bucket::Cybersecurity.target_share() - 0.05).abs() < 1e-9);
+        assert!((Bucket::Reasoning.target_share() - 0.10).abs() < 1e-9);
+
+        let sum: f64 = Bucket::ALL.iter().map(|b| b.target_share()).sum();
+        assert!((sum - 1.0).abs() < 1e-9);
+
+        let default_budget: f64 = 40_202_409_240.0;
+        let sources = default_sources();
+        for bucket in Bucket::ALL {
+            let supply: u64 = sources
+                .iter()
+                .filter(|s| s.bucket == bucket)
+                .map(|s| s.max_tokens)
+                .sum();
+            let required = (default_budget * bucket.target_share()).ceil() as u64;
+            assert!(
+                supply >= required,
+                "bucket {} supply {} < required {}",
+                bucket.name(),
+                supply,
+                required
+            );
+        }
+    }
 }
