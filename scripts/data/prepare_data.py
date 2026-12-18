@@ -511,9 +511,9 @@ DOMAIN_SAMPLING_WEIGHTS = {
 # =============================================================================
 
 PRETRAIN_TARGET_SHARE = {
-    "general":       0.50,
-    "code":          0.25,
-    "cybersecurity": 0.15,
+    "general":       0.80,
+    "code":          0.05,
+    "cybersecurity": 0.05,
     "instruction":   0.10,
 }
 
@@ -820,7 +820,7 @@ DATASET_SOURCES = {
         "hf_name": "karpathy/climbmix-400b-shuffle",
         "description": "High-quality general pretraining data (covers FineWeb-Edu/Wikipedia EN)",
         "category": "general",
-        "max_tokens": 60_000_000_000,
+        "max_tokens": 100_000_000_000,
         "text_column": "text",
         "split": "train",
         "streaming": True,

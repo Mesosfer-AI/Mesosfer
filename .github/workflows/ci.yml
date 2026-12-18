@@ -31,4 +31,4 @@ jobs:
         run: uv sync --frozen --extra cpu --group dev
 
       - name: Run unit tests
-        run: uv run pytest -m "not slow" -q
+        run: uv run --no-sync pytest -m "not slow" -q

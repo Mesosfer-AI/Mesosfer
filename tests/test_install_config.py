@@ -88,3 +88,15 @@ def test_rocm_extra_declares_triton_directly():
 
     assert "triton-rocm" in names, f"rocm extra must list triton-rocm directly, got {rocm}"
     assert any(s.get("index") == "pytorch-rocm" for s in config["tool"]["uv"]["sources"]["triton-rocm"])
+
+
+def test_pytest_config_includes_repo_root_on_pythonpath():
+    """Plain `pytest` / `uv run --no-sync pytest` must resolve repo-root modules without a build-system."""
+    pythonpath = _pyproject()["tool"]["pytest"]["ini_options"].get("pythonpath", [])
+    assert "." in pythonpath
+
+
+def test_ci_workflow_preserves_cpu_sync_during_pytest():
+    """CI syncs `--extra cpu --group dev` first; `uv run` must pass `--no-sync` so it does not re-download CUDA torch."""
+    workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "uv run --no-sync pytest" in workflow
